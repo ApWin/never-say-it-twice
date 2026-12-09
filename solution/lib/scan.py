@@ -192,6 +192,18 @@ _PM_BUILTINS = {"install", "i", "ci", "add", "remove", "rm", "exec", "dlx", "x",
                 "workspace", "workspaces", "cache", "global", "set", "node", "patch", "npx", "bin", "root", "uninstall"}
 
 
+def _has(names) -> str:
+    """What does exist, so the line can be corrected rather than guessed at."""
+    names = sorted(n for n in names if re.match(r"^[\w:.-]{1,40}$", n))[:12]
+    return " (it has %s)" % ", ".join("`%s`" % n for n in names) if names else ""
+
+
+def line_checks_out(root: str, rel: str, text: str) -> bool:
+    """The line names at least one command or path, and none of them is stale now."""
+    spans = code_spans(text)
+    return bool(spans) and not stale_items(root, [(rel, 0, text)])
+
+
 def _script_problem(span: str, root: str, base_dir: str) -> str | None:
     toks = span.split()
     if len(toks) < 2:
@@ -208,12 +220,12 @@ def _script_problem(span: str, root: str, base_dir: str) -> str | None:
             return None
         scripts = _package_scripts(root, base_dir)
         if scripts is not None and script not in scripts:
-            return "package.json has no `%s` script" % script
+            return "package.json has no `%s` script%s" % (script, _has(scripts))
         return None
     if pm == "make" and not toks[1].startswith("-"):
         targets = _make_targets(root, base_dir)
         if targets is not None and toks[1] not in targets:
-            return "the Makefile has no `%s` target" % toks[1]
+            return "the Makefile has no `%s` target%s" % (toks[1], _has(targets))
     return None
 
 

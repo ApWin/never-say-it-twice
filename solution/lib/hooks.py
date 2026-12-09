@@ -222,7 +222,8 @@ def _repair_asks(root: str, rt: dict) -> tuple:
             continue
         keys.append(k)
         want = item.get("suggestion") or item.get("expect")
-        fix = " Correct it to use `%s`." % want if want else ""
+        fix = " Correct it to use `%s`." % want if want else \
+            " Correct it to what works now; if you can't tell what replaces it, ask the person."
         asks.append("%s:%d is out of date: %s.%s Fix the line in place now (don't add a second, contradicting line; "
                     "don't just delete it)." % (
                         item["file"], item["line"], item["problem"], fix))
@@ -248,17 +249,30 @@ def _repair_state(root: str, item: dict) -> str:
             in_block = False
         elif not in_block:
             mine.append(st)
+    import scan
+
+    stale_kind = str(item.get("key", "")).startswith("stale:")
     if item.get("line_hash"):
         still = item["line_hash"] in {short_hash(ln) for ln in mine}
     else:
         still = (item.get("text") or "").strip() in mine
     if still:
+        if stale_kind and scan.line_checks_out(root, item["file"], item.get("text") or ""):
+            return "done"  # the line was right after all: what it names exists now (script added, path restored)
         return "still says `%s`" % item["ref"]
     want = item.get("suggestion") or item.get("expect")
-    if not want:
-        return "done"
     seen = set(item.get("seen") or [])
     fresh = [ln for ln in mine if short_hash(ln) not in seen]  # only a line written since counts as the fix
+    if not want:
+        # Nothing known replaces it (a script that is simply gone): only a corrected line counts. It must be about the
+        # same thing as the old line, and name a command or path that works now. Deleting the line loses what it said.
+        ref_words = engine._content(item.get("ref") or "")
+        topic = engine._content(item.get("text") or "") - ref_words
+        for ln in fresh:
+            if (not topic or topic & engine._content(ln)) and scan.line_checks_out(root, item["file"], ln):
+                return "done"
+        return ("was removed, and no corrected line says what replaces `%s` (nothing known does); check it with the "
+                "person" % item["ref"])
     if item.get("kind") == "command" or item.get("expect"):
         ok = any(engine.matching.command_in_line(want, ln) for ln in fresh)
     else:

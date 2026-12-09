@@ -489,6 +489,45 @@ class CleanTest(Base):
         self.assertNotIn("prettier`", self.r.read("CLAUDE.md"))
         self.assertIn("Keep PRs small", lines[3])
 
+    def _missing_script(self):
+        self.r.write("package.json", json.dumps({"name": "x", "scripts": {"compile": "tsc", "test": "node --test"}}))
+        self.r.write("CLAUDE.md", "# Project\n\n- Compile with `npm run build`.\n- Keep PRs small.\n")
+        self.r.commit("scripts")
+        ctx = json.dumps(self.r.hook("session-start", {"source": "startup"}))
+        self.assertIn("no `build` script", ctx)
+        self.assertIn("compile", ctx, "the scripts that do exist are named, so Claude can correct the line")
+        stop = self.r.stop()
+        self.assertEqual(stop.get("decision"), "block")
+        self.assertIn("ask the person", stop.get("reason", ""))
+
+    def test_deleting_a_line_with_no_known_replacement_is_left_unresolved(self):
+        self._missing_script()
+        self.r.write("CLAUDE.md", "# Project\n\n- Keep PRs small.\n")  # deleted, not corrected
+        last = self.r.stop(active=True)
+        self.assertNotEqual(last.get("decision"), "block", "the turn may finish")
+        self.assertIn("left unresolved: CLAUDE.md:3 was removed", last.get("systemMessage", ""))
+        self.assertTrue(all(not i.get("done") for i in self.r.runtime()["stale"]))
+
+    def test_unrelated_new_line_is_not_a_correction(self):
+        self._missing_script()
+        self.r.write("CLAUDE.md", "# Project\n\n- Keep PRs small.\n- Run `npm test` before pushing.\n")
+        self.assertIn("left unresolved", json.dumps(self.r.stop(active=True)))
+
+    def test_line_corrected_to_a_script_that_exists(self):
+        self._missing_script()
+        self.r.write("CLAUDE.md", "# Project\n\n- Compile with `npm run compile`.\n- Keep PRs small.\n")
+        self.assertNotIn("left unresolved", json.dumps(self.r.stop(active=True)))
+
+    def test_line_corrected_to_another_missing_script(self):
+        self._missing_script()
+        self.r.write("CLAUDE.md", "# Project\n\n- Compile with `npm run bild`.\n- Keep PRs small.\n")
+        self.assertIn("left unresolved", json.dumps(self.r.stop(active=True)))
+
+    def test_line_made_right_by_adding_the_script(self):
+        self._missing_script()
+        self.r.write("package.json", json.dumps({"name": "x", "scripts": {"build": "tsc", "compile": "tsc"}}))
+        self.assertNotIn("left unresolved", json.dumps(self.r.stop(active=True)))
+
     def test_lower_authority_does_not_override_the_person(self):
         self.r.prompt("we use pnpm")
         self.r.nsit("add", "Use pnpm", "--key", "pm", "--quote", "we use pnpm")

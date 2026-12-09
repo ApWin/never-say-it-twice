@@ -654,7 +654,7 @@ def maintain(root: str, led: dict, rt: dict) -> list:
         report.append("Stale line %s:%d: %s.%s" % (
             it["file"], it["line"], it["problem"],
             " Correct it to `%s` (don't delete the line)." % it["suggestion"] if it.get("suggestion") else
-            " Correct or remove it."))
+            " Correct it in place; if you can't tell what replaces it, ask the person. Don't just delete it."))
     return report
 
 

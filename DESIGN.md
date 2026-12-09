@@ -76,7 +76,9 @@ Instruction files are scanned for paths and commands in backticks. A path that n
 a `npm run x` / `make x` whose script or target is gone is flagged. Plugin-owned rules are repaired automatically when the rename is unambiguous;
 hand-written lines are reported to Claude, and the stop gate checks once that they were corrected: the outdated line must be gone
 **and** a line written since then must say the replacement (the new path, or the command that works); a line that was already in the
-file doesn't count. Deleting the line is not a repair.
+file doesn't count. Deleting the line is not a repair. When nothing known replaces it (a script that is simply gone), Claude is told
+which scripts or targets exist, and only a new line about the same thing that names a command or path that checks out counts; a
+deletion is left unresolved for the person and the turn ends. If the line turns out right (the script was added), it is settled.
 
 ## Enforcement
 
