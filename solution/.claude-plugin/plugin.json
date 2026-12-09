@@ -1,5 +1,7 @@
 {
   "name": "never-say-it-twice",
-  "version": "0.1.0",
-  "description": "My entry for the Never say it twice challenge."
+  "version": "1.0.0",
+  "description": "Gives Claude a project memory that keeps decisions with who, when and why; ends rules when their condition is met; applies them only where they belong; learns from failed commands; replaces outdated lines; and blocks rules that keep getting broken.",
+  "author": { "name": "ApWin" },
+  "keywords": ["memory", "claude-md", "rules", "hooks", "decisions"]
 }

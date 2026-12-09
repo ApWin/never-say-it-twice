@@ -1,0 +1,3 @@
+#!/usr/bin/env bash
+# never-say-it-twice: record and inspect the rules this project keeps. Run `nsit --help`.
+exec python3 -B "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../lib/cli.py" "$@"

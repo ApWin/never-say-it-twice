@@ -1,11 +1,13 @@
 {
   "name": "never-say-it-twice",
-  "owner": { "name": "Your name" },
+  "owner": {
+    "name": "ApWin"
+  },
   "plugins": [
     {
       "name": "never-say-it-twice",
       "source": "./solution",
-      "description": "My entry for the Never say it twice challenge."
+      "description": "Project memory for Claude Code: decisions with who/when/why, rules that end themselves, scoped rules, lessons from failures, clean instruction files, and blocks for rules that keep getting broken."
     }
   ]
 }

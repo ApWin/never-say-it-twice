@@ -1,0 +1,90 @@
+# Design: never-say-it-twice
+
+The plugin keeps a project's rules as **records with evidence and conditions**, not as loose lines of text.
+Every failure the challenge names is a missing field on a line of `CLAUDE.md`:
+
+| Failure | Missing field | Job |
+|---|---|---|
+| A decision gets overridden because nobody knows why | `why`, `who`, `when`, `quote` | Remember |
+| A one-day remark becomes a permanent order | `until` (a checkable end condition) | Expire |
+| A line goes stale when the code moves | `anchors` (paths and commands it names) | Stale |
+| A rule sits where Claude never looks at the right moment | `scope` (paths, commands, tasks) | Scope |
+| The same command fails again next session | `source: observed` + the command that worked | Learn |
+| A new line contradicts an old one | `key` + `supersedes` | Clean |
+| The rule gets broken anyway | `enforcement` + `violations` | Block |
+
+## Where things live (in the project, so a fresh checkout has them)
+
+| Path | What | Loaded into Claude's context? |
+|---|---|---|
+| `.claude/nsit/ledger.json` | Source of truth: every rule, its evidence, status and history | No |
+| `.claude/nsit/DECISIONS.md` | Human-readable log of every rule ever kept, with history | No |
+| `CLAUDE.md` (managed block only) | Active project-wide rules, one line each, with why / who / when | Yes, every session |
+| `.claude/rules/nsit-*.md` | Active rules scoped to paths, with `paths:` front matter | Only when Claude touches a matching file |
+| `.claude/nsit/runtime/` (git-ignored) | Recent prompts, failures and successes for pairing; processed event ids | No |
+
+Command- and task-scoped rules are not written into any loaded file. Hooks inject them at the moment they apply.
+Everything outside the managed block and the `nsit-*` files is the person's and is never rewritten by the plugin.
+
+## Record fields
+
+`id, key, text, why, who, when, commit, quote, source{kind, ref}, evidence, status, enforcement, scope{paths, commands, tasks}, until, check, anchors, supersedes, superseded_by, ended{at, reason}, counts{applied, violations, blocked}, seen_events`
+
+Three independent axes (so "uncertain" never silently means "gone"):
+
+- **evidence**: `explicit` (the person said it), `doc` (a hand-written instruction file says it), `observed` (a failure and a working alternative were both seen), `inferred` (Claude's guess).
+- **status**: `candidate`, `active`, `unresolved`, `expired`, `superseded`.
+- **enforcement**: `remind` or `block`.
+
+An explicit rule whose end condition can't be checked stays enforced, marked unresolved. An inferred rule never blocks.
+
+## Write rules (deterministic; the model only proposes)
+
+1. **Grounding.** An `explicit` record needs the person's exact words; the script checks the quote against the prompts the hook recorded. If it isn't there, the record is downgraded to `inferred`. Text from plugin-owned files never counts as evidence, so the plugin can't corroborate itself.
+2. **Restate is a no-op.** Same key, same scope, same text: add provenance, change nothing else.
+3. **Supersede only on a real match.** Same key **and** same scope **and** at least equal authority (`explicit` 3 > `doc` = `observed` 2 > `inferred` 1). Different scope: both rules live, each where it applies. Lower authority: kept as `unresolved` conflict, old rule untouched.
+4. **Idempotent events.** Every hook event has a stable id (`tool_use_id`, prompt hash). An id is processed once: no double counts, no double supersedes, no repeated repair requests.
+5. **Recoverable writes.** Schema version, file lock, write-to-temp-then-rename, and a generation number stamped into every generated file. Any mismatch is repaired by regenerating plugin-owned content only.
+6. **No secrets.** One scrubber runs on every string before any write: known key formats, `key=value` secrets, URLs with passwords, bearer tokens, JWTs, private keys, long random strings, and literal values found in the project's `.env*` files.
+
+## Learning from failures
+
+A failed command followed by a **different** command that succeeds creates a **candidate**, not a rule.
+It is promoted only if both ran in the same folder, in the right order, in the same session, and look like the same operation
+(same verb: test, build, install, lint, run, migrate, ...). Network and timeout failures are ignored.
+A promoted lesson blocks the exact failing form next time, with the working command in the reason.
+If the failing command is written in an instruction file, that line must be corrected, not deleted.
+
+## Ending and staleness
+
+End conditions the script can check: `merged:<branch>`, `tag:<pattern>`, `date:<YYYY-MM-DD>`, `exists:<path>`, `gone:<path>`, `contains:<file>:<text>`.
+Anything else is kept as text and the rule stays `unresolved` (still enforced if explicit).
+At session start and before a matching action, conditions are checked and met ones end the rule, with the reason recorded.
+
+Instruction files are scanned for paths and commands in backticks. A path that no longer exists is looked up in git's rename history;
+a `npm run x` / `make x` whose script or target is gone is flagged. Plugin-owned rules are repaired automatically when the rename is unambiguous;
+hand-written lines are reported to Claude, and the stop gate checks once that they were corrected.
+
+## Enforcement
+
+- The person says "never X" and X is precise (a command form or a path): **block now**.
+- A hand-written prohibition in `CLAUDE.md` with a precise command or path: watched. The first violation is counted and pointed out; the second is **blocked**.
+- An observed lesson: block the exact failing form, with the alternative.
+- Inferred rules: reminders only.
+
+Matching is by tokens, not substrings: commands are split on `&&`, `||`, `;`, `|`, env assignments are dropped, and the leading words must match.
+Paths are resolved against the project root before glob matching.
+
+## Forcing the write to happen (bounded)
+
+The `Stop` hook blocks the end of a turn **once** when: a decision was spoken but not recorded or skipped; a failure and a different success were seen but not learned or dismissed;
+or a stale line that was reported still exists. After one attempt it checks the result and lets the turn end, leaving anything unfixed as `unresolved`.
+
+## Evidence this design leans on
+
+- Mehtiyev et al., *When Instruction Files Go Stale* (arXiv 2611.09802): agents work around stale lines but never repair them; correcting beats deleting.
+- Islam et al., *LEDGER* (arXiv 2611.20927): the model proposes, fixed rules decide; grounding and trust levels.
+- Peng et al., *StateWise* (arXiv 2610.05241): check the records an action depends on before acting.
+- Chao et al., *STALE* (arXiv 2605.06527): keep superseded facts out of what the agent reads; an explicit unknown state.
+- Gloaguen et al., *Evaluating AGENTS.md* (arXiv 2602.11988): extra context costs; write only what the code doesn't already say.
+- Zhang et al., *ACE* (arXiv 2510.04618): itemised entries with ids and counters, edited locally.

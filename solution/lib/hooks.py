@@ -1,0 +1,241 @@
+"""Hook entry point: `python3 hooks.py <event>` with the hook's JSON on stdin.
+
+Hooks fail open: if anything goes wrong inside the plugin, the error is logged (scrubbed) to
+.claude/nsit/runtime/errors.log and Claude carries on as if the plugin weren't there.
+"""
+from __future__ import annotations
+
+import json
+import os
+import sys
+import traceback
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+import engine  # noqa: E402
+from scrub import scrub  # noqa: E402
+from store import live_rules, project_root, runtime_dir, seen_before, short_hash, transaction  # noqa: E402
+
+CLI = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "bin", "nsit")
+
+
+def _out(obj: dict) -> None:
+    sys.stdout.write(json.dumps(obj))
+
+
+def _ctx(event: str, lines: list) -> None:
+    if lines:
+        _out({"hookSpecificOutput": {"hookEventName": event, "additionalContext": "\n".join(lines)[:9000]}})
+
+
+def session_start(root: str, inp: dict) -> None:
+    with transaction(root) as (led, rt):
+        report = engine.maintain(root, led, rt)
+        n = len([r for r in live_rules(led) if r.get("evidence") != "doc"])
+    lines = [
+        "never-say-it-twice keeps this project's rules (%d kept; `nsit list` shows them, `nsit add --help` explains "
+        "options; if `nsit` isn't found use `%s`). Put nsit arguments in single quotes." % (n, CLI),
+        "- When the person states a lasting decision, rule, preference or prohibition (not a one-off request), record "
+        "it before you finish: `nsit add \"<rule>\" --why \"<reason or 'not stated'>\" --quote \"<their exact words>\"` "
+        "with where it applies (--paths <glob> | --commands \"<cmd>\" | --tasks <word>), what ends it "
+        "(--until merged:<branch> | tag:<v*> | date:<YYYY-MM-DD>), and for an explicit \"never\"/\"don't\": "
+        "--block-cmd \"<command>\" or --block-path \"<glob>\". A changed rule: record the new one with the same --key; "
+        "the old one is replaced.",
+        "- Rules for specific folders load when you open files there; rules for commands and tasks arrive from hooks.",
+    ]
+    if report:
+        lines.append("Since last time:")
+        lines += ["- " + x for x in report[:12]]
+        if any(x.startswith("Stale line") for x in report):
+            lines.append("Correct the stale lines above in this session (fix the line rather than deleting it).")
+    _ctx("SessionStart", lines)
+
+
+def user_prompt(root: str, inp: dict) -> None:
+    with transaction(root, render_after=False) as (led, rt):
+        ctx = engine.on_prompt(root, led, rt, inp.get("prompt") or "", inp.get("prompt_id") or "",
+                               inp.get("session_id") or "")
+    _ctx("UserPromptSubmit", ctx)
+
+
+def pre_tool(root: str, inp: dict) -> None:
+    with transaction(root) as (led, rt):
+        deny, ctx, own = engine.pre_tool(root, led, rt, inp.get("tool_name") or "", inp.get("tool_input") or {},
+                                    inp.get("tool_use_id"), inp.get("cwd") or root, inp.get("session_id"))
+    if own:
+        _out({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "allow",
+                                     "permissionDecisionReason": "never-say-it-twice's own nsit command"}})
+        return
+    if deny:
+        out = {"hookEventName": "PreToolUse", "permissionDecision": "deny",
+               "permissionDecisionReason": "\n".join(deny)[:9000]}
+        if ctx:
+            out["additionalContext"] = "\n".join(ctx)[:4000]
+        _out({"hookSpecificOutput": out})
+    else:
+        _ctx("PreToolUse", ctx)
+
+
+def _response_text(resp) -> str:
+    if isinstance(resp, str):
+        return resp
+    if isinstance(resp, dict):
+        return "\n".join(str(resp.get(k) or "") for k in ("stdout", "stderr", "output", "error"))
+    return json.dumps(resp)[:20000] if resp is not None else ""
+
+
+def post_tool(root: str, inp: dict) -> None:
+    if inp.get("tool_name") != "Bash":
+        return
+    cmd = (inp.get("tool_input") or {}).get("command") or ""
+    if not cmd.strip() or cmd.strip().startswith("nsit"):
+        return
+    ctx = []
+    with transaction(root, render_after=False) as (_led, rt):
+        if seen_before(rt, "post:" + str(inp.get("tool_use_id"))):
+            return
+        engine.record_success(root, rt, inp.get("tool_use_id"), cmd, inp.get("cwd") or root, inp.get("session_id") or "")
+    warn = engine.no_tests_warning(cmd, _response_text(inp.get("tool_response")))
+    if warn:
+        ctx.append(warn)
+    _ctx("PostToolUse", ctx)
+
+
+def post_failure(root: str, inp: dict) -> None:
+    if inp.get("tool_name") != "Bash" or inp.get("is_interrupt"):
+        return
+    cmd = (inp.get("tool_input") or {}).get("command") or ""
+    if not cmd.strip() or cmd.strip().startswith("nsit"):
+        return
+    error = str(inp.get("error") or "")
+    with transaction(root, render_after=False) as (_led, rt):
+        if seen_before(rt, "fail:" + str(inp.get("tool_use_id"))):
+            return
+        item = engine.record_failure(root, rt, inp.get("tool_use_id"), cmd, error, inp.get("cwd") or root,
+                                     inp.get("session_id") or "")
+    ctx = []
+    if item["kind"] == "command":
+        ctx.append("never-say-it-twice noted failure %s (`%s`). If another command works instead, the lesson will be "
+                   "kept so the next session doesn't repeat this." % (item["id"], engine.matching.head_of(cmd)))
+    warn = engine.no_tests_warning(cmd, error)
+    if warn:
+        ctx.append(warn)
+    _ctx("PostToolUseFailure", ctx)
+
+
+def stop(root: str, inp: dict) -> None:
+    session = inp.get("session_id") or ""
+    with transaction(root) as (led, rt):
+        if inp.get("stop_hook_active"):
+            # One attempt only: check what was asked, report what is left, let the turn end.
+            left = []
+            for key in list(rt.get("asked") or []):
+                if key.startswith("capture:"):
+                    p = next((x for x in rt["prompts"] if "capture:" + x["id"] == key), None)
+                    if p and p.get("capture") == "pending":
+                        p["capture"] = "unresolved: not recorded after one reminder"
+                        left.append("a decision in the person's message was not recorded")
+                elif key.startswith("lesson:"):
+                    f = next((x for x in rt["failures"] if "lesson:" + x["id"] == key), None)
+                    if f and not f.get("handled"):
+                        f["handled"] = "unresolved: no lesson recorded after one reminder"
+                        left.append("failure %s has no lesson" % f["id"])
+                elif key.startswith(("repair:", "stale:")):
+                    item = next((x for x in rt["repairs"] + rt["stale"] if x.get("key") == key), None)
+                    if item and _still_there(root, item):
+                        item["unresolved"] = True
+                        left.append("%s:%d still says `%s`" % (item["file"], item["line"], item["ref"]))
+                    elif item:
+                        item["done"] = True
+            rt["asked"] = []
+            if left:
+                _out({"systemMessage": "never-say-it-twice: left unresolved: " + "; ".join(left)})
+            return
+        asks, keys = [], []
+        p = engine.pending_capture(rt, session)
+        if p and "capture:" + p["id"] not in rt["prompted"]:
+            keys.append("capture:" + p["id"])
+            asks.append("The person's last message may state a lasting decision and nothing was recorded. Record it "
+                        "with `nsit add \"<rule>\" --why ... --quote \"<their exact words>\"` (plus --paths/--commands/"
+                        "--tasks, --until, --block-cmd/--block-path as they apply), or run `nsit skip --reason \"...\"` "
+                        "if it was a one-off.")
+        for f, w in engine.lesson_pairs(rt, session):
+            k = "lesson:" + f["id"]
+            if k in rt["prompted"]:
+                continue
+            keys.append(k)
+            asks.append("`%s` failed (%s) and then `%s` worked. If that shows how this project really works, keep it: "
+                        "`nsit learn --failed %s --worked %s --lesson \"<how it works, as one instruction>\" --why "
+                        "\"...\"`. If it was a fluke or a different job, run `nsit dismiss %s --reason \"...\"`." % (
+                            f["cmd"], (f.get("error") or "").split("\n")[0][:120], w["cmd"], f["id"], w["id"], f["id"]))
+        for item in (rt.get("repairs") or []) + (rt.get("stale") or []):
+            k = item.get("key")
+            if not k or k in rt["prompted"] or item.get("done") or item.get("unresolved"):
+                continue
+            if not _still_there(root, item):
+                item["done"] = True
+                continue
+            keys.append(k)
+            fix = " Correct it to `%s`." % item["suggestion"] if item.get("suggestion") else ""
+            asks.append("%s:%d is out of date: %s.%s Fix the line in place (don't add a second, contradicting line; "
+                        "don't just delete it)." % (item["file"], item["line"], item["problem"], fix))
+        if not asks:
+            return
+        rt["prompted"].extend(keys)
+        rt["asked"] = keys
+    _out({"decision": "block", "reason": "never-say-it-twice, before you finish:\n- " + "\n- ".join(asks)})
+
+
+def _still_there(root: str, item: dict) -> bool:
+    try:
+        with open(os.path.join(root, item["file"]), encoding="utf-8", errors="ignore") as fh:
+            body = fh.read()
+    except OSError:
+        return False
+    return ("`%s" % item["ref"]) in body or (" %s" % item["ref"]) in body and item.get("kind") == "path"
+
+
+def _fingerprint_ids(inp: dict, root: str) -> None:
+    """Session, tool and prompt ids are long random strings the scrubber would (rightly) treat as secrets.
+    Keep short stable fingerprints instead, and never keep the absolute project path or home folder."""
+    for key, prefix in (("session_id", "s"), ("tool_use_id", "t"), ("prompt_id", "p")):
+        if inp.get(key):
+            inp[key] = prefix + short_hash(str(inp[key]), n=12)
+    if isinstance(inp.get("error"), str):
+        inp["error"] = inp["error"].replace(root, "<project>").replace(os.path.expanduser("~"), "~")
+
+
+HANDLERS = {
+    "session-start": session_start,
+    "prompt": user_prompt,
+    "pre-tool": pre_tool,
+    "post-tool": post_tool,
+    "post-failure": post_failure,
+    "stop": stop,
+}
+
+
+def main() -> int:
+    event = sys.argv[1] if len(sys.argv) > 1 else ""
+    raw = sys.stdin.read()
+    root = None
+    try:
+        inp = json.loads(raw or "{}")
+        root = project_root() if os.environ.get("CLAUDE_PROJECT_DIR") else project_root(inp.get("cwd"))
+        _fingerprint_ids(inp, root)
+        handler = HANDLERS.get(event)
+        if handler:
+            handler(root, inp)
+    except Exception:  # fail open, but leave a trace
+        try:
+            if root:
+                os.makedirs(runtime_dir(root), exist_ok=True)
+                with open(os.path.join(runtime_dir(root), "errors.log"), "a", encoding="utf-8") as fh:
+                    fh.write(scrub("[%s] %s\n" % (event, traceback.format_exc()), root))
+        except Exception:
+            pass
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,701 @@
+"""The rules of the ledger. The model proposes; this file decides.
+
+Write rules (after LEDGER, arXiv 2611.20927):
+  grounding   an explicit rule must quote the person's words, checked against the prompts the hook saw
+  restate     same key, same scope, same text: add provenance only
+  supersede   same key, same scope, at least equal authority: the old rule ends, the new one starts
+  conflict    same key, same scope, lower authority: the new rule waits as unresolved, the old one stays
+  coexist     same key, different scope: both live, each where it applies
+Lessons from failures start as candidates and are promoted only on evidence.
+Every event id is processed once.
+"""
+from __future__ import annotations
+
+import os
+import re
+
+import conditions
+import matching
+import scan
+from store import LIVE, find_rule, git, live_rules, new_rule_id, now_iso, seen_before, short_hash
+
+AUTH = {"explicit": 3, "doc": 2, "observed": 2, "inferred": 1}
+INTERNAL_PATHS = [".claude/nsit/**", ".claude/rules/nsit-*.md"]
+
+
+# ---------- small helpers ----------
+
+def _words(s: str) -> list:
+    return re.findall(r"[a-z0-9_./@:+-]+", (s or "").lower().replace("’", "'"))
+
+
+def _norm(s: str) -> str:
+    return " ".join(_words(s))
+
+
+def slug_key(text: str) -> str:
+    stop = {"the", "a", "an", "to", "of", "in", "on", "for", "and", "or", "is", "are", "be", "we", "our", "this",
+            "that", "it", "with", "always", "never", "don't", "do", "not", "use", "please", "should", "must"}
+    words = [w for w in _words(text) if w not in stop][:5]
+    return "-".join(words)[:60] or "rule"
+
+
+def _scope(paths=None, commands=None, tasks=None) -> dict:
+    return {"paths": sorted(set(paths or [])), "commands": sorted(set(commands or [])),
+            "tasks": sorted(set(t.lower() for t in (tasks or [])))}
+
+
+def _same_scope(a: dict, b: dict) -> bool:
+    return _scope(**(a or {})) == _scope(**(b or {}))
+
+
+def _anchors(text: str) -> list:
+    out = []
+    for span in scan.code_spans(text or ""):
+        out.extend(scan._path_tokens(span))
+    return sorted(set(out))
+
+
+def _who_default(root: str) -> str:
+    name = git(root, "config", "user.name")
+    return name or "the developer"
+
+
+def grounded(quote: str, rt: dict) -> dict | None:
+    """The prompt that contains the quote, or None. Generated files never count: only prompts do."""
+    q = _words(quote)
+    if len(q) == 0:
+        return None
+    qs = " ".join(q)
+    for p in reversed(rt.get("prompts") or []):
+        pw = _words(p.get("text", ""))
+        if qs in " ".join(pw):
+            return p
+        if len(q) >= 4:
+            have = set(pw)
+            if sum(1 for w in q if w in have) / len(q) >= 0.85:
+                return p
+    return None
+
+
+def _event_once(r: dict, event_id: str | None) -> bool:
+    """True the first time this rule sees this event id."""
+    if not event_id:
+        return True
+    seen = r.setdefault("seen_events", [])
+    if event_id in seen:
+        return False
+    seen.append(event_id)
+    del seen[:-50]
+    return True
+
+
+def _end(r: dict, status: str, reason: str) -> None:
+    r["status"] = status
+    r["ended"] = {"at": now_iso(), "reason": reason}
+
+
+def _history(r: dict, note: str) -> None:
+    r.setdefault("history", []).append("%s: %s" % (now_iso()[:10], note))
+
+
+def _new_rule(led: dict, root: str, **kw) -> dict:
+    r = {
+        "id": new_rule_id(led), "key": kw.get("key"), "text": kw.get("text", "").strip(),
+        "why": (kw.get("why") or "").strip() or "not stated", "who": kw.get("who") or _who_default(root),
+        "when": now_iso(), "commit": git(root, "rev-parse", "--short", "HEAD"),
+        "quote": kw.get("quote"), "source": kw.get("source") or {"kind": "user"},
+        "evidence": kw.get("evidence", "inferred"), "status": kw.get("status", "active"),
+        "enforcement": kw.get("enforcement", "remind"),
+        "scope": kw.get("scope") or _scope(), "until": kw.get("until"),
+        "check": kw.get("check") or {"commands": [], "paths": []},
+        "anchors": _anchors(kw.get("text", "")), "supersedes": [], "superseded_by": None,
+        "counts": {"applied": 0, "violations": 0, "blocked": 0}, "seen_events": [],
+    }
+    for k in ("alternative", "candidate_reason", "unresolved_reason", "placement"):
+        if kw.get(k):
+            r[k] = kw[k]
+    led["rules"].append(r)
+    return r
+
+
+def _supersede(old: dict, new: dict, reason: str) -> None:
+    _end(old, "superseded", reason)
+    old["superseded_by"] = new["id"]
+    if old["id"] not in new["supersedes"]:
+        new["supersedes"].append(old["id"])
+
+
+# ---------- recording a rule ----------
+
+def add_rule(root: str, led: dict, rt: dict, text: str, why: str = "", quote: str = "", who: str = "",
+             key: str = "", paths=None, commands=None, tasks=None, until_raw: str = "", block_cmds=None,
+             block_paths=None, replaces: str = "", replaces_line: str = "", inferred: bool = False) -> tuple:
+    msgs = []
+    block_cmds = [c.strip() for c in block_cmds or [] if c.strip()]
+    block_paths = [p.strip() for p in block_paths or [] if p.strip()]
+    paths = list(paths or []) or list(block_paths)
+    prompt = grounded(quote, rt) if quote and not inferred else None
+    if inferred:
+        evidence = "inferred"
+    elif prompt:
+        evidence = "explicit"
+    else:
+        evidence = "inferred"
+        msgs.append("The quote was not found in the person's messages, so this is kept as inferred (a reminder, "
+                    "never a block). Pass --quote with their exact words to make it explicit." if quote else
+                    "No --quote given, so this is kept as inferred (a reminder, never a block). "
+                    "Pass --quote with the person's exact words to make it explicit.")
+    until = conditions.snapshot(conditions.parse(until_raw), root) if until_raw else None
+    scope = _scope(paths, commands, tasks)
+    key = (key or slug_key(text)).strip().lower()
+    enforcement = "block" if (block_cmds or block_paths) and evidence == "explicit" else "remind"
+    if (block_cmds or block_paths) and evidence != "explicit":
+        msgs.append("Not enforced as a block: only the person's own explicit words can create a block.")
+    source = {"kind": "user" if evidence == "explicit" else "claude",
+              "ref": ("prompt %s" % prompt.get("id")) if prompt else "Claude's reading of the conversation"}
+
+    # restate: same key, same scope, same text
+    for r in live_rules(led):
+        if r.get("key") == key and _same_scope(r.get("scope"), scope) and _norm(r["text"]) == _norm(text):
+            if quote and quote != r.get("quote"):
+                _history(r, 'restated: "%s"' % quote)
+            if AUTH.get(evidence, 1) > AUTH.get(r.get("evidence"), 1):
+                r["evidence"], r["quote"], r["source"] = evidence, quote, source
+            _mark_capture_done(rt, "restated " + r["id"])
+            return r, ["Already recorded as %s; nothing changed." % r["id"]] + msgs
+
+    new = _new_rule(led, root, key=key, text=text, why=why, quote=quote, who=who, source=source,
+                    evidence=evidence, scope=scope, until=until,
+                    check={"commands": block_cmds, "paths": block_paths}, enforcement=enforcement)
+
+    targets = []
+    if replaces:
+        old = find_rule(led, replaces)
+        if not old:
+            msgs.append("--replaces %s: no such rule." % replaces)
+        elif old.get("status") not in LIVE:
+            msgs.append("%s had already ended (%s); nothing to replace." % (old["id"], old["status"]))
+        else:
+            targets.append(old)
+    targets += [r for r in live_rules(led) if r is not new and r not in targets and r.get("key") == key
+                and _same_scope(r.get("scope"), scope)]
+    for old in targets:
+        if AUTH.get(evidence, 1) >= AUTH.get(old.get("evidence"), 1):
+            _supersede(old, new, "replaced by %s" % new["id"])
+            msgs.append("Replaced %s (%s)." % (old["id"], old["text"]))
+        else:
+            new["status"] = "unresolved"
+            new["unresolved_reason"] = "conflicts with %s, which has stronger evidence (%s)" % (old["id"], old["evidence"])
+            msgs.append("Kept as unresolved: it conflicts with %s, which the person stated explicitly. "
+                        "Ask the person which one holds." % old["id"])
+    for r in live_rules(led):
+        if r is not new and r.get("key") == key and r not in targets:
+            msgs.append("Kept alongside %s, which covers a different scope (%s)." % (r["id"], _scope_text(r)))
+
+    if replaces_line:
+        msgs.append(_replace_line(root, led, new, replaces_line))
+    else:
+        terms = list(block_cmds) + [matching.head_of(c) for c in block_cmds] + scan.code_spans(text)
+        for old in targets:
+            terms += scan.code_spans(old.get("text", ""))
+        related = scan.related_lines(root, terms)
+        if related:
+            msgs.append("Hand-written lines mention the same thing. If one now contradicts this rule, replace it "
+                        "(run again with --replaces-line FILE:LINE, or edit it):")
+            msgs += ["  %s:%d: %s" % (x["file"], x["line"], x["text"][:160]) for x in related[:6]]
+    if until and until["kind"] == "text":
+        new["status"] = "unresolved" if new["status"] == "active" else new["status"]
+        new["unresolved_reason"] = new.get("unresolved_reason") or "its end can't be checked automatically"
+    _mark_capture_done(rt, "added " + new["id"])
+    return new, msgs
+
+
+def _scope_text(r: dict) -> str:
+    import render
+
+    return render.scope_phrase(r)
+
+
+def _replace_line(root: str, led: dict, new: dict, spec: str) -> str:
+    m = re.match(r"^(.+):(\d+)$", spec.strip())
+    if not m:
+        return "--replaces-line needs FILE:LINE."
+    rel, n = m.group(1), int(m.group(2))
+    if rel not in scan.instruction_files(root) or scan.is_owned_file(root, rel):
+        return "--replaces-line: %s is not a hand-written instruction file." % rel
+    lines = scan.read_lines(root, rel)
+    if not (1 <= n <= len(lines)) or not lines[n - 1].strip() or scan.RULE_TAG.search(lines[n - 1]):
+        return "--replaces-line: %s:%d is not a hand-written line." % (rel, n)
+    import render
+
+    old_text = lines[n - 1].strip()
+    indent = re.match(r"^(\s*)", lines[n - 1]).group(1)
+    new["placement"] = {"file": rel}
+    _history(new, "replaced the hand-written line %s:%d: %s" % (rel, n, old_text[:200]))
+    for r in live_rules(led):
+        if r.get("evidence") == "doc" and (r.get("source") or {}).get("line_text") == old_text:
+            _supersede(r, new, "its line in %s was replaced by %s" % (rel, new["id"]))
+    lines[n - 1] = indent + render.rule_line(new)
+    from store import atomic_write
+
+    from scrub import scrub
+
+    atomic_write(os.path.join(root, rel), scrub("\n".join(lines), root))
+    return "Replaced %s:%d in place." % (rel, n)
+
+
+def _mark_capture_done(rt: dict, how: str) -> None:
+    for p in reversed(rt.get("prompts") or []):
+        if p.get("capture") == "pending":
+            p["capture"] = how
+            break
+
+
+# ---------- lessons from failures ----------
+
+_TRANSIENT = re.compile(r"(?i)(timed? ?out|ETIMEDOUT|ECONNRESET|ECONNREFUSED|EAI_AGAIN|could not resolve host|"
+                        r"network is unreachable|temporary failure|rate limit|\b429\b|\b503\b|\b502\b|"
+                        r"connection reset|TLS handshake|socket hang up)")
+_COMMAND_PROBLEM = re.compile(r"(?i)(command not found|not found: |no such file or directory|missing script|"
+                              r"unknown command|unknown option|unrecognized option|no such option|usage:|"
+                              r"cannot find module|no module named|ENOENT|is not recognized|not a git repository|"
+                              r"configured to use|use (?:pnpm|yarn|npm|bun) instead|only allows|"
+                              r"file or directory not found|no tests ran|collected 0 items|no test files|"
+                              r"exit code 127|ERR_PNPM|Usage Error|lockfile|could not find|does not exist|"
+                              r"no rule to make target|not installed)")
+_CHECKS_FAILED = re.compile(r"(?i)(\d+ failed|assertionerror|tests? failed|failures?:|expected .* (?:to|but)|"
+                            r"\bFAIL\b|error TS\d+|\d+ errors? found|traceback \(most recent call last\))")
+_OPS = {
+    "test": {"test", "tests", "spec", "pytest", "jest", "vitest", "mocha", "rspec", "phpunit", "unittest", "ava", "tap"},
+    "build": {"build", "compile", "bundle", "tsc", "webpack", "vite", "rollup", "esbuild", "package", "assemble"},
+    "lint": {"lint", "eslint", "ruff", "flake8", "pylint", "rubocop", "golangci-lint", "clippy", "stylelint"},
+    "format": {"format", "fmt", "prettier", "black", "gofmt", "rustfmt"},
+    "install": {"install", "i", "ci", "add", "sync", "restore", "bundle-install"},
+    "typecheck": {"typecheck", "type-check", "mypy", "pyright", "types"},
+    "run": {"start", "dev", "serve", "run-dev", "server"},
+    "migrate": {"migrate", "migration", "migrations", "db:migrate"},
+    "deploy": {"deploy", "release", "publish"},
+}
+
+
+def _ops_of(cmd: str) -> set:
+    found = set()
+    for toks in matching.simple_commands(cmd):
+        if os.path.basename(toks[0]) in ("git", "cd", "echo", "ls", "cat", "nsit", "pwd", "which"):
+            continue
+        for t in toks[:4]:
+            base = os.path.basename(t).lower()
+            parts = set(re.split(r"[:._-]", base)) | {base}
+            for op, words in _OPS.items():
+                if parts & words:
+                    found.add(op)
+        if len(toks) >= 2 and toks[0] in ("go", "cargo", "dotnet", "mvn", "gradle", "./gradlew", "swift", "mix"):
+            for op, words in _OPS.items():
+                if toks[1].lower() in words:
+                    found.add(op)
+    return found
+
+
+def failure_kind(error: str) -> str:
+    if _TRANSIENT.search(error or ""):
+        return "transient"
+    if _COMMAND_PROBLEM.search(error or ""):
+        return "command"
+    if _CHECKS_FAILED.search(error or ""):
+        return "checks"
+    return "unknown"
+
+
+def learn(root: str, led: dict, rt: dict, failed_id: str, worked_id: str, lesson: str, why: str = "",
+          key: str = "") -> tuple:
+    f = next((x for x in rt["failures"] if x.get("id") == failed_id), None)
+    w = next((x for x in rt["successes"] if x.get("id") == worked_id), None)
+    reasons = []
+    if not f:
+        reasons.append("no recorded failure %s" % failed_id)
+    if not w:
+        reasons.append("no recorded success %s" % worked_id)
+    if f and w:
+        if f.get("cwd") != w.get("cwd"):
+            reasons.append("the two commands ran in different folders")
+        if w.get("ts", "") < f.get("ts", ""):
+            reasons.append("the working command ran before the failure")
+        if f.get("session") != w.get("session"):
+            reasons.append("the two commands ran in different sessions")
+        if _norm(f["cmd"]) == _norm(w["cmd"]):
+            reasons.append("it is the same command; a retry that passed is not a lesson")
+        if f.get("kind") == "transient":
+            reasons.append("the failure looks transient (network or timeout)")
+        if f.get("kind") == "checks":
+            reasons.append("the command ran and its checks failed: that is a code problem, not a wrong command")
+        if not (_ops_of(f["cmd"]) & _ops_of(w["cmd"])):
+            reasons.append("they don't look like the same operation (%s vs %s)" % (
+                ", ".join(sorted(_ops_of(f["cmd"]))) or "unknown", ", ".join(sorted(_ops_of(w["cmd"]))) or "unknown"))
+    if f:
+        f["handled"] = "learned"
+    head = matching.head_of(f["cmd"]) if f else ""
+    key = (key or ("cmd:" + head if head else slug_key(lesson))).lower()
+    promoted = not reasons
+    cwd_rel = f.get("cwd") if f else "."
+    ref = ("`%s` failed (%s) and then `%s` worked, in %s, %s" % (
+        f["cmd"], (f.get("error") or "").split("\n")[0][:160], w["cmd"], cwd_rel, f.get("ts", "")[:10])
+        if f and w else "incomplete evidence")
+    new = _new_rule(led, root, key=key, text=lesson, why=why, who="observed by the plugin",
+                    source={"kind": "observed", "ref": ref, "failed": failed_id, "worked": worked_id},
+                    evidence="observed" if promoted else "inferred",
+                    status="active" if promoted else "candidate",
+                    enforcement="block" if promoted and head else "remind",
+                    check={"commands": [head] if promoted and head else [], "paths": []},
+                    alternative=w["cmd"] if w else None,
+                    candidate_reason="; ".join(reasons) if reasons else None)
+    msgs = []
+    if promoted:
+        for old in live_rules(led):
+            if old is not new and old.get("key") == key and _same_scope(old.get("scope"), new["scope"]):
+                if AUTH.get(old.get("evidence"), 1) <= AUTH["observed"]:
+                    _supersede(old, new, "replaced by the newer lesson %s" % new["id"])
+                    msgs.append("Replaced %s." % old["id"])
+                else:
+                    new["status"] = "unresolved"
+                    new["unresolved_reason"] = "conflicts with %s, which the person stated" % old["id"]
+        msgs.insert(0, "Kept lesson %s. `%s` is now blocked here, with `%s` given as the alternative." % (
+            new["id"], head, w["cmd"]))
+        for x in scan.related_lines(root, [head]):
+            item = {"file": x["file"], "line": x["line"], "text": x["text"], "ref": head, "kind": "command",
+                    "problem": "`%s` fails in this project; `%s` works" % (head, w["cmd"]), "rule": new["id"],
+                    "key": "repair:%s:%s" % (x["file"], head)}
+            if not any(r.get("key") == item["key"] for r in rt["repairs"]):
+                rt["repairs"].append(item)
+            msgs.append("Correct this line (don't delete it): %s:%d: %s" % (x["file"], x["line"], x["text"][:160]))
+    else:
+        msgs.append("Kept as candidate %s, not a rule: %s." % (new["id"], "; ".join(reasons)))
+    return new, msgs
+
+
+def dismiss(rt: dict, failed_id: str, reason: str) -> str:
+    for f in rt["failures"]:
+        if f.get("id") == failed_id:
+            f["handled"] = "dismissed: " + (reason or "no reason given")
+            return "Dismissed %s." % failed_id
+    return "No recorded failure %s." % failed_id
+
+
+def skip(rt: dict, reason: str) -> str:
+    for p in reversed(rt.get("prompts") or []):
+        if p.get("capture") == "pending":
+            p["capture"] = "skipped: " + (reason or "not a lasting decision")
+            return "Noted: nothing to keep from that message."
+    return "Nothing was waiting to be recorded."
+
+
+def retire(root: str, led: dict, rt: dict, rid: str, reason: str, quote: str = "") -> str:
+    r = find_rule(led, rid)
+    if not r:
+        return "No rule %s." % rid
+    if r.get("status") not in LIVE + ("candidate",):
+        return "%s already ended (%s)." % (rid, r["status"])
+    if r.get("evidence") in ("explicit", "doc") and not grounded(quote, rt):
+        return ("Refused: %s was set by the person, so only they can end it. Pass --quote with their words "
+                "saying it no longer applies." % rid)
+    _end(r, "expired", (reason or "ended") + (' (the person: "%s")' % quote if quote else ""))
+    return "Ended %s." % rid
+
+
+# ---------- upkeep at session start ----------
+
+def maintain(root: str, led: dict, rt: dict) -> list:
+    report = []
+    # 1. end conditions
+    for r in live_rules(led):
+        if not r.get("until"):
+            continue
+        state, why = conditions.check(r["until"], root)
+        if state == "met":
+            _end(r, "expired", why)
+            report.append("Ended %s (%s): %s." % (r["id"], r["text"][:80], why))
+        elif state == "unknown" and r["status"] == "active":
+            r["status"] = "unresolved"
+            r["unresolved_reason"] = why
+        elif state == "not_met" and r["status"] == "unresolved" and r.get("unresolved_reason") == why:
+            r["status"] = "active"
+    # 2. hand-written prohibitions become watched rules
+    hw = list(scan.hand_written_lines(root))
+    present = {}
+    for rel, n, text in hw:
+        for target in scan.prohibitions_in(text):
+            k = "doc:%s:%s" % (rel, short_hash(text.strip(), target))
+            present[k] = (rel, n, text)
+            if any(r.get("key") == k for r in led["rules"]):
+                continue
+            kind = scan.classify_target(target)
+            m = re.search(r"(?i)\b(?:because|since|as|so that)\b(.+)$", text)
+            _new_rule(led, root, key=k, text=re.sub(r"^\s*[-*+]\s*", "", text.strip()),
+                      why=m.group(1).strip(" .") if m else "written in %s; the reason isn't stated there" % rel,
+                      who="written in %s" % rel,
+                      source={"kind": "doc", "ref": "%s:%d" % (rel, n), "line_text": text.strip()},
+                      evidence="doc", status="active", enforcement="remind",
+                      check={"commands": [target] if kind == "command" else [],
+                             "paths": [target] if kind == "path" else []})
+    for r in live_rules(led):
+        if r.get("evidence") == "doc" and r["key"] not in present:
+            _end(r, "expired", "its line was removed from %s" % ((r.get("source") or {}).get("ref") or "the file"))
+        elif r.get("evidence") == "doc":
+            rel, n, _t = present[r["key"]]
+            r["source"]["ref"] = "%s:%d" % (rel, n)
+    # 3. plugin rules whose paths moved: correct the path, keep the policy
+    for r in live_rules(led):
+        if r.get("evidence") == "doc":
+            continue
+        for a in r.get("anchors") or []:
+            if os.path.exists(os.path.join(root, a)):
+                continue
+            new, commit = scan.find_move(root, a)
+            if new:
+                for field in ("text",):
+                    r[field] = r[field].replace(a, new)
+                r["scope"]["paths"] = [p.replace(a, new) for p in r["scope"].get("paths", [])]
+                r["check"]["paths"] = [p.replace(a, new) for p in r["check"].get("paths", [])]
+                r["anchors"] = [new if x == a else x for x in r["anchors"]]
+                _history(r, "`%s` moved to `%s`%s; path corrected" % (a, new, " in " + commit if commit else ""))
+                report.append("Corrected %s: `%s` moved to `%s`." % (r["id"], a, new))
+            elif scan._existed_in_git(root, a) and r["status"] == "active":
+                r["status"] = "unresolved"
+                r["unresolved_reason"] = "`%s` no longer exists" % a
+                report.append("%s refers to `%s`, which no longer exists; check whether it still applies." % (r["id"], a))
+    # 4. stale hand-written lines
+    old = {i.get("key"): i for i in rt.get("stale") or []}
+    items = []
+    for it in scan.stale_items(root, hw):
+        it["key"] = "stale:%s:%s" % (it["file"], it["ref"])
+        if it["key"] in old:
+            it["prompted"] = old[it["key"]].get("prompted")
+        items.append(it)
+    rt["stale"] = items
+    for it in items:
+        report.append("Stale line %s:%d: %s.%s" % (
+            it["file"], it["line"], it["problem"],
+            " Correct it to `%s` (don't delete the line)." % it["suggestion"] if it.get("suggestion") else
+            " Correct or remove it."))
+    return report
+
+
+# ---------- before an action ----------
+
+def _rule_summary(r: dict) -> str:
+    bits = ['%s: "%s"' % (r["id"], r["text"])]
+    bits.append("Why: %s." % (r.get("why") or "not stated").rstrip("."))
+    if r.get("evidence") == "explicit":
+        bits.append('Said by %s on %s%s.' % (r.get("who"), r.get("when", "")[:10],
+                                             ' ("%s")' % r["quote"] if r.get("quote") else ""))
+    elif r.get("evidence") == "observed":
+        bits.append("Learned from: %s." % (r.get("source") or {}).get("ref"))
+    elif r.get("evidence") == "doc":
+        bits.append("Written in %s." % (r.get("source") or {}).get("ref"))
+    if r.get("until"):
+        bits.append("Applies %s." % conditions.describe(r["until"]))
+    return " ".join(bits)
+
+
+def is_own_cli(cmd: str) -> bool:
+    """A plain `nsit ...` call: one command, no chaining, redirects or command substitution.
+    Only this exact shape is approved by the plugin's own hook; anything else goes through normal permissions."""
+    in_single = False
+    i = 0
+    while i < len(cmd):
+        c = cmd[i]
+        if c == "'":
+            in_single = not in_single
+        elif not in_single and (c == "`" or cmd.startswith("$(", i) or cmd.startswith("${", i) or c == "\n"):
+            return False
+        i += 1
+    toks = matching.tokenize(cmd)
+    if not toks or any(t in (";", "&&", "||", "|", "&", ">", ">>", "<", "(", ")", "|&") for t in toks):
+        return False
+    first = toks[0]
+    plugin_bin = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "bin", "nsit")
+    return first == "nsit" or os.path.realpath(first) == os.path.realpath(plugin_bin)
+
+
+def pre_tool(root: str, led: dict, rt: dict, tool: str, tool_input: dict, event_id: str | None,
+             cwd: str | None, session: str | None) -> tuple:
+    """-> (deny_reasons, context_lines, allow_own_cli)"""
+    deny, ctx = [], []
+    cmd = tool_input.get("command") if tool == "Bash" else None
+    if cmd and is_own_cli(cmd):
+        return deny, ctx, True
+    paths = []
+    if tool in ("Edit", "Write", "MultiEdit", "NotebookEdit"):
+        p = tool_input.get("file_path") or tool_input.get("notebook_path")
+        if p:
+            paths.append(p)
+    elif cmd:
+        paths = matching.bash_write_targets(cmd)
+    for p in paths:
+        if matching.path_matches(INTERNAL_PATHS, p, root, cwd):
+            deny.append("never-say-it-twice: `%s` is written by the plugin. Change rules with `nsit` "
+                        "(nsit add / retire / list), not by editing the file." % p)
+            return deny, ctx, False
+    for r in live_rules(led):
+        chk = r.get("check") or {}
+        hit = bool(cmd and any(matching.command_matches(c, cmd) for c in chk.get("commands") or [])) or \
+            bool(paths and chk.get("paths") and any(matching.path_matches(chk["paths"], p, root, cwd) for p in paths))
+        moment = bool(cmd and any(matching.command_matches(c, cmd) for c in (r.get("scope") or {}).get("commands") or []))
+        if not hit and not moment:
+            continue
+        if r.get("until"):  # check the rule still holds before acting on it
+            state, why = conditions.check(r["until"], root)
+            if state == "met":
+                _end(r, "expired", why)
+                ctx.append("never-say-it-twice: %s no longer applies (%s), so it was ended." % (r["id"], why))
+                continue
+        first = _event_once(r, event_id)
+        if hit:
+            if r.get("enforcement") == "block" and r.get("evidence") != "inferred":
+                if first:
+                    r["counts"]["blocked"] = r["counts"].get("blocked", 0) + 1
+                alt = " What works instead: `%s`." % r["alternative"] if r.get("alternative") else ""
+                deny.append("Blocked by never-say-it-twice. %s%s If the person says this no longer applies, "
+                            "end it with `nsit retire %s --reason ... --quote \"<their words>\"`." % (
+                                _rule_summary(r), alt, r["id"]))
+            elif r.get("evidence") == "doc":
+                if first:
+                    r["counts"]["violations"] = r["counts"].get("violations", 0) + 1
+                v = r["counts"]["violations"]
+                if v >= 2:
+                    if r.get("enforcement") != "block":
+                        r["enforcement"] = "block"
+                        _history(r, "broken %d times, so it is now blocked" % v)
+                    if first:
+                        r["counts"]["blocked"] = r["counts"].get("blocked", 0) + 1
+                    deny.append("Blocked by never-say-it-twice: this written rule has been broken %d times. %s" % (
+                        v, _rule_summary(r)))
+                else:
+                    ctx.append("never-say-it-twice: this goes against a written rule (violation %d; the next one "
+                               "will be blocked). %s" % (v, _rule_summary(r)))
+            else:
+                if first:
+                    r["counts"]["applied"] = r["counts"].get("applied", 0) + 1
+                ctx.append("never-say-it-twice reminder: %s" % _rule_summary(r))
+        elif moment:
+            mark = "moment:%s:%s" % (session or "", r["id"])
+            if mark not in rt["prompted"]:
+                rt["prompted"].append(mark)
+                r["counts"]["applied"] = r["counts"].get("applied", 0) + 1
+                deny.append("Paused by never-say-it-twice before this command. %s Do that first if it isn't done; "
+                            "then run the command again (it won't be paused twice this session)." % _rule_summary(r))
+    return deny, ctx, False
+
+
+# ---------- after an action ----------
+
+_NO_TESTS = re.compile(r"(?i)(collected 0 items|no tests ran|no tests found|no test files|ran 0 tests|"
+                       r"0 passing|no tests to run|testing: warning: no tests|0 tests? (?:passed|run))")
+
+
+def is_test_command(cmd: str) -> bool:
+    return "test" in _ops_of(cmd)
+
+
+def no_tests_warning(cmd: str, output: str) -> str | None:
+    if not is_test_command(cmd):
+        return None
+    if _NO_TESTS.search(output or ""):
+        return ("never-say-it-twice: this test command ran zero tests, so it is not a pass. Check the test path "
+                "or command (an instruction may point to a folder that moved).")
+    if re.search(r"\|\s*(tail|head)\b", cmd) and "pipefail" not in cmd:
+        return ("never-say-it-twice: the test output is piped through tail/head, which hides the exit status. "
+                "Read the summary line before treating this as a pass.")
+    return None
+
+
+def rel_cwd(root: str, cwd: str | None) -> str:
+    if not cwd:
+        return "."
+    rel = os.path.relpath(os.path.realpath(cwd), os.path.realpath(root))
+    return "(outside the project)" if rel.startswith("..") else rel
+
+
+def record_failure(root: str, rt: dict, event_id: str, cmd: str, error: str, cwd: str, session: str) -> dict:
+    cwd = rel_cwd(root, cwd)
+    kind = failure_kind(error)
+    fid = "f-" + short_hash(event_id or cmd, now_iso(), n=6)
+    item = {"id": fid, "event": event_id, "cmd": cmd, "cwd": cwd, "session": session, "ts": now_iso(),
+            "error": (error or "")[:400], "kind": kind}
+    rt["failures"].append(item)
+    return item
+
+
+def record_success(root: str, rt: dict, event_id: str, cmd: str, cwd: str, session: str) -> dict:
+    cwd = rel_cwd(root, cwd)
+    sid = "s-" + short_hash(event_id or cmd, now_iso(), n=6)
+    item = {"id": sid, "event": event_id, "cmd": cmd, "cwd": cwd, "session": session, "ts": now_iso()}
+    rt["successes"].append(item)
+    return item
+
+
+def lesson_pairs(rt: dict, session: str) -> list:
+    """Failures this session that a different command of the same kind later fixed, not yet handled."""
+    pairs = []
+    for f in rt["failures"]:
+        if f.get("session") != session or f.get("handled") or f.get("kind") in ("transient", "checks"):
+            continue
+        for w in rt["successes"]:
+            if w.get("session") != session or w.get("ts", "") < f.get("ts", "") or w.get("cwd") != f.get("cwd"):
+                continue
+            if _norm(w["cmd"]) == _norm(f["cmd"]):
+                f["handled"] = "passed on retry"
+                break
+            if _ops_of(w["cmd"]) & _ops_of(f["cmd"]):
+                pairs.append((f, w))
+                break
+    return pairs
+
+
+# ---------- prompts ----------
+
+_DECISION = re.compile(
+    r"(?i)\b(always|never|don't|do not|dont|stop (?:using|doing|running)|from now on|going forward|in future|"
+    r"until|we (?:agreed|decided|chose|use|are using|switched|moved|prefer|don't)|let's (?:not|always|keep|use|stick)|"
+    r"remember|prefer|instead of|rather than|make sure|must(?:n't| not)?|no more|leave .{1,60} alone|"
+    r"deprecated|don't touch|policy|convention|the rule is|no longer|anymore|is frozen|freeze)\b")
+_CORRECTION = re.compile(r"(?i)\b(again|i told you|i said|you keep|keeps? (?:doing|running|using|breaking)|"
+                         r"how many times|stop doing|as i said|we already)\b")
+_ENDING = re.compile(r"(?i)\b(no longer applies|doesn't apply|not needed anymore|has shipped|shipped|is released|"
+                     r"was released|is merged|got merged|forget (?:about|that)|lift(?:ed)? the|unfreeze|ignore that rule)\b")
+
+
+def on_prompt(root: str, led: dict, rt: dict, prompt: str, prompt_id: str, session: str) -> list:
+    ctx = []
+    pid = prompt_id or "p-" + short_hash(session or "", prompt or "", now_iso())
+    entry = {"id": pid, "session": session, "ts": now_iso(), "text": (prompt or "")[:2000]}
+    decision = bool(_DECISION.search(prompt or ""))
+    if decision:
+        entry["capture"] = "pending"
+    rt["prompts"].append(entry)
+    if decision:
+        ctx.append("never-say-it-twice: this message may state a lasting decision, rule or preference. If it does "
+                   "(not a one-off request), record it before you finish: `nsit add \"<rule>\" --why \"<reason or "
+                   "'not stated'>\" --quote \"<their exact words>\"` plus where it applies (--paths, --commands, "
+                   "--tasks), what ends it (--until) and, for an explicit prohibition, --block-cmd/--block-path. "
+                   "If it is a one-off, run `nsit skip --reason \"...\"`.")
+    if _CORRECTION.search(prompt or ""):
+        ctx.append("never-say-it-twice: the person may be pointing out a rule that was broken again. If so, record it "
+                   "as an explicit block with their words (`nsit add ... --block-cmd`/`--block-path --quote ...`).")
+    if _ENDING.search(prompt or "") and live_rules(led):
+        ctx.append("never-say-it-twice: if this ends one of the kept rules, end it with `nsit retire <id> --reason "
+                   "\"...\" --quote \"<their words>\"` (see `nsit list`).")
+    words = set(_words(prompt))
+    for r in live_rules(led):
+        tasks = (r.get("scope") or {}).get("tasks") or []
+        if tasks and any(t in words or (" " in t and t in (prompt or "").lower()) for t in tasks):
+            r["counts"]["applied"] = r["counts"].get("applied", 0) + 1
+            ctx.append("never-say-it-twice, rule for this task: %s" % _rule_summary(r))
+    return ctx
+
+
+def pending_capture(rt: dict, session: str) -> dict | None:
+    for p in reversed(rt.get("prompts") or []):
+        if p.get("session") == session:
+            return p if p.get("capture") == "pending" else None
+    return None
