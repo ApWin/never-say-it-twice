@@ -108,7 +108,7 @@ class Repo:
         for dirpath, dirs, files in os.walk(self.root):
             dirs[:] = [d for d in dirs if d != ".git"]
             for f in files:
-                if f == ".env":
+                if f == ".env" or f.startswith(".env"):
                     continue
                 with open(os.path.join(dirpath, f), errors="ignore") as fh:
                     blob += "\n" + fh.read()
@@ -177,6 +177,17 @@ class RememberTest(Base):
         self.assertEqual(self.r.rule("r-0001")["evidence"], "inferred")
         self.r.nsit("add", "Keep money as integer cents", "--quote", "Keep money as integer cents in billing")
         self.assertEqual(self.r.rule("r-0002")["evidence"], "explicit")
+
+    def test_quote_ending_where_the_sentence_ends(self):
+        self.r.prompt("Quick note: we use pnpm in this repo, never npm, because npm install wrecks the pnpm lockfile. "
+                      "And leave build.js alone until the bundler branch is merged, since that branch rewrites it. Thanks!")
+        self.r.nsit("add", "Use pnpm, never npm", "--quote",
+                    "we use pnpm in this repo, never npm, because npm install wrecks the pnpm lockfile",
+                    "--block-cmd", "npm install")
+        self.r.nsit("add", "Leave build.js alone", "--quote",
+                    "leave build.js alone until the bundler branch is merged, since that branch rewrites it",
+                    "--block-path", "build.js")
+        self.assertEqual([r["evidence"] for r in self.r.ledger()["rules"]], ["explicit", "explicit"])
 
     def test_speaker_is_not_guessed_from_git(self):
         self.r.prompt("we use pnpm here")
@@ -499,7 +510,7 @@ class CleanTest(Base):
         self.assertEqual(self.r.stop().get("decision"), "block")
         self.r.write("CLAUDE.md", "# Project\n\n- Keep PRs small.\n")  # deleted, not corrected
         msg = self.r.stop(active=True).get("systemMessage", "")
-        self.assertIn("nothing says `tests/current`", msg)
+        self.assertIn("no corrected line says `tests/current`", msg)
 
 
 # ---------- 6. Stop a rule being broken again ----------
@@ -590,6 +601,20 @@ class ReleaseScenarioTest(Base):
         self.assertTrue(denied)
         self.assertIn("pytest tests/current", reason)
 
+    def test_a_line_flagged_by_the_lesson_is_asked_for_in_the_same_turn(self):
+        self.r.ran("pytest tests/legacy", ok=False, error="Exit code 4\nERROR: file or directory not found: tests/legacy")
+        self.r.ran("pytest tests/current", ok=True, error="3 passed in 0.02s")
+        self.r.stop()
+        rt = self.r.runtime()
+        self.r.nsit("learn", "--failed", rt["failures"][-1]["id"], "--worked", rt["successes"][-1]["id"],
+                    "--lesson", "Run the tests with pytest tests/current", "--why", "the tests moved")
+        again = self.r.stop(active=True)  # Claude kept the lesson but left the line as it was
+        self.assertEqual(again.get("decision"), "block")
+        self.assertIn("CLAUDE.md:3 is out of date", again.get("reason", ""))
+        last = self.r.stop(active=True)  # asked once only: no loop
+        self.assertNotEqual(last.get("decision"), "block")
+        self.assertIn("left unresolved", json.dumps(last))
+
     def test_new_path_collecting_zero_tests_teaches_nothing(self):
         self.r.ran("pytest tests/legacy", ok=False, error="Exit code 4\nERROR: file or directory not found: tests/legacy")
         self.r.ran("pytest tests/current", ok=False, error="Exit code 5\ncollected 0 items\n\nno tests ran in 0.01s")
@@ -600,6 +625,154 @@ class ReleaseScenarioTest(Base):
         rules = self.r.ledger()["rules"] if self.r.exists(".claude/nsit/ledger.json") else []
         self.assertFalse(any(x.get("enforcement") == "block" and x.get("evidence") == "observed" for x in rules))
         self.assertFalse(self.r.bash("pytest tests/legacy")[0])
+
+
+class SecondReviewTest(Base):
+    """Variations found by a second, adversarial review of the fixes above."""
+
+    def test_quote_must_be_about_the_rule_and_forbid_to_block(self):
+        self.r.prompt("please run npm install")
+        self.r.nsit("add", "Never run npm install", "--quote", "npm install", "--block-cmd", "npm install")
+        self.assertFalse(self.r.bash("npm install")[0], "the person asked to run it; a bare command is no prohibition")
+        self.r.prompt("never force-push to main")
+        self.r.nsit("add", "Never force-push", "--key", "force-push", "--quote", "never force-push to main",
+                    "--block-cmd", "git push --force")
+        self.r.prompt("thanks")
+        self.r.nsit("add", "Force-push is fine", "--key", "force-push", "--quote", "thanks")
+        self.assertTrue(self.r.bash("git push --force origin main")[0], "'thanks' can't lift the person's block")
+
+    def test_claude_cannot_retire_with_any_fragment(self):
+        self.r.prompt("never force-push to main")
+        self.r.nsit("add", "Never force-push", "--quote", "never force-push to main", "--block-cmd", "git push --force")
+        self.r.prompt("ok, now please push the fix to main")
+        self.assertIn("Refused", self.r.nsit("retire", "r-0001", "--quote", "push the fix", check=False))
+        self.assertIn("Refused", self.r.nsit("retire", "r-0001", "--quote", "never force-push to main", check=False))
+        self.assertTrue(self.r.bash("git push --force origin main")[0])
+        self.r.prompt("you can force-push now, the history rewrite is done")
+        self.assertIn("Ended", self.r.nsit("retire", "r-0001", "--quote", "you can force-push now"))
+        self.assertFalse(self.r.bash("git push --force origin main")[0])
+
+    def test_restating_without_the_block_keeps_it(self):
+        self.r.prompt("never force-push")
+        self.r.nsit("add", "Never force-push", "--quote", "never force-push", "--block-cmd", "git push --force")
+        self.r.prompt("again: never force-push")
+        self.r.nsit("add", "Never force-push", "--quote", "again: never force-push")
+        self.assertTrue(self.r.bash("git push --force")[0])
+
+    def _freeze(self, branch):
+        self.r.prompt("leave app alone until %s is merged" % branch)
+        self.r.nsit("add", "Leave app alone", "--quote", "leave app alone until %s is merged" % branch,
+                    "--block-path", "app/**", "--until", "merged:" + branch)
+
+    def test_a_branch_without_merged_work_is_not_merged(self):
+        self._freeze("redesign")
+        sh(self.r.root, "git", "branch", "redesign")  # created after the rule, no commits of its own
+        self.r.hook("session-start", {"source": "startup"})
+        self.assertEqual(self.r.rule("r-0001")["status"], "active")
+        self.r.write("other.txt", "1\n")
+        self.r.commit("main moves on")
+        sh(self.r.root, "git", "branch", "-f", "redesign", "main")  # reset to main: still no work of its own
+        self.r.hook("session-start", {"source": "startup"})
+        self.assertEqual(self.r.rule("r-0001")["status"], "active")
+
+    def test_a_merge_of_another_branch_does_not_count(self):
+        self._freeze("ui")
+        sh(self.r.root, "git", "checkout", "-q", "-b", "build-fix")
+        self.r.write("f.txt", "1\n")
+        self.r.commit("fix")
+        sh(self.r.root, "git", "checkout", "-q", "main")
+        sh(self.r.root, "git", "merge", "-q", "--no-ff", "-m", "Merge branch 'build-fix'", "build-fix")
+        sh(self.r.root, "git", "branch", "-D", "build-fix")
+        self.r.hook("session-start", {"source": "startup"})
+        self.assertNotEqual(self.r.rule("r-0001")["status"], "expired")
+
+    def test_folder_operations_hit_a_path_block(self):
+        self.r.write("app/checkout/a.ts", "1\n")
+        self.r.prompt("never touch app/checkout")
+        self.r.nsit("add", "Don't touch checkout", "--quote", "never touch app/checkout", "--block-path", "app/checkout/**")
+        for cmd in ("rm -rf app/checkout", "git rm -r app/checkout", "mv app/checkout app/old", "cp x app/checkout/",
+                    "cd app && rm -rf checkout", "rm -rf app", "cd %s/app && rm -rf checkout" % self.r.root):
+            self.assertTrue(self.r.bash(cmd)[0], cmd)
+        for cmd in ("cp app/checkout/a.ts /tmp/a.ts", "rm -rf app/other", "ls app/checkout"):
+            self.assertFalse(self.r.bash(cmd)[0], cmd)
+
+    def test_written_folder_and_dotfile_prohibitions(self):
+        self.r.write("CLAUDE.md", "# P\n\n- Never edit `generated/`.\n")
+        self.r.write("generated/a.ts", "1\n")
+        self.r.write("mobile/CLAUDE.md", "# M\n\n- Never edit `.env`.\n")
+        self.r.commit("rules")
+        self.r.hook("session-start", {"source": "startup"})
+        self.assertFalse(self.r.edit("generated/a.ts")[0])
+        self.assertTrue(self.r.edit("generated/a.ts")[0], "second violation of a written rule is blocked")
+        self.r.edit("mobile/.env")
+        self.assertTrue(self.r.edit("mobile/.env")[0])
+        self.assertFalse(self.r.edit(".env")[0], "the mobile rule is about mobile/.env")
+
+    def test_cd_forms(self):
+        self.r.write("mobile/CLAUDE.md", "# M\n\n- Never run `npm install`.\n")
+        self.r.commit("rules")
+        self.r.hook("session-start", {"source": "startup"})
+        for cmd in ("pushd mobile && ls && popd && npm install", "(cd mobile && ls) && npm install"):
+            self.assertNotIn("written rule", self.r.bash(cmd)[1], cmd)
+        self.assertIn("violation 1", self.r.bash("cd %s/mobile && npm install" % self.r.root)[1])
+
+    def test_lesson_learned_after_cd_stays_in_that_folder(self):
+        self.r.write("api/x", "1\n")
+        self.r.ran("cd api && npm test", ok=False, error="Exit code 1\nThis project is configured to use pnpm")
+        self.r.ran("cd api && pnpm test", ok=True, error="3 passed")
+        rt = self.r.runtime()
+        self.r.nsit("learn", "--failed", rt["failures"][-1]["id"], "--worked", rt["successes"][-1]["id"],
+                    "--lesson", "Use pnpm in api")
+        self.assertTrue(self.r.bash("cd api && npm test")[0])
+        self.assertFalse(self.r.bash("npm test")[0])
+        self.assertFalse(self.r.bash("cd web && npm test")[0])
+
+    def test_zero_tests_across_runners(self):
+        zero = [("cargo test", "running 0 tests\ntest result: ok. 0 passed; 0 failed"), ("rspec", "0 examples, 0 failures"),
+                ("phpunit", "No tests executed!"), ("mvn test", "Tests run: 0, Failures: 0"),
+                ("node --test", "# tests 0\n# pass 0"), ("dotnet test", "No test is available in x.dll"),
+                ("mix test", "0 tests, 0 failures"), ("swift test", "Executed 0 tests, with 0 failures"),
+                ("deno test", "ok | 0 passed | 0 failed")]
+        for cmd, out in zero:
+            self.assertIn("zero tests", json.dumps(self.r.ran(cmd, ok=True, error=out)), cmd)
+        some = [("go test ./...", "ok  \tex/a\t0.01s\n?   \tex/b\t[no test files]"),
+                ("cargo test", "running 5 tests\ntest result: ok. 5 passed\n   Doc-tests x\nrunning 0 tests"),
+                ("mvn test", "Tests run: 0, Failures: 0\nTests run: 12, Failures: 0")]
+        for cmd, out in some:
+            self.assertNotIn("zero tests", json.dumps(self.r.ran(cmd, ok=True, error=out)), cmd)
+
+    def test_the_persons_text_is_never_rewritten(self):
+        self.r.write(".env", "DB_HOST=postgres\nAPI_TOKEN=tok3n9x7y6\n")
+        mine = "# P\n\n- Start with `docker compose up -d postgres`.\n- Id 123e4567-e89b-12d3-a456-426614174000.\n"
+        self.r.write("CLAUDE.md", mine)
+        self.r.hook("session-start", {"source": "startup"})
+        self.r.prompt("use postgres, not sqlite")
+        self.r.nsit("add", "Use postgres, not sqlite", "--quote", "use postgres, not sqlite")
+        md = self.r.read("CLAUDE.md")
+        self.assertTrue(md.startswith(mine))
+        self.assertIn("Use postgres, not sqlite", md)
+
+    def test_many_secret_shapes(self):
+        self.r.write(".env", "SERVICE_PIN=4821 # rotate monthly\nexport STAGING_SECRET='zq81vv' # note\nDB_PW=k9x2q\n"
+                             "PASSPHRASE=lemon\n")
+        self.r.write("apps/api/src/config/.env", "DEEP_TOKEN=deepv4lue\n")
+        self.r.hook("session-start", {"source": "startup"})
+        for c in ("./deploy.sh 4821 zq81vv k9x2q lemon deepv4lue", "mysql -uroot -phunter22 db",
+                  "docker login -u me -p s3cr3tpass", "sshpass -p 'hunter23' ssh h", "curl -u admin:hunter24 https://x",
+                  "redis-cli -u redis://:hunter25@localhost", "curl -H 'Cookie: sid=abc123def456' https://x",
+                  "git clone https://glpat-" + "AbCdEf123456GhIjKl78@gitlab.com/a/b", "zip -P hunter26 a.zip b"):
+            self.r.ran(c, ok=False, error="Exit code 1")
+        for p in ("the password for staging is hunter27", "the staging db password is tiger", "pw: hunter28",
+                  "db creds are admin:hunter30", "the 2FA code is 482913", "door code is 7731",
+                  "card 4111 1111 1111 1111", "SSN 123-45-6789", "DB_PASS=hunter31", "bad \ud800 char"):
+            self.r.prompt(p)
+        self.r.prompt("we use pnpm")
+        self.r.nsit("add", "Use pnpm", "--quote", "we use pnpm", "--why", "the old vault key was k3yz9",
+                    "--who", "Ana (login ana / pw Tr0ub4)")
+        blob = self.r.plugin_files_text()
+        for secret in ("4821", "zq81vv", "k9x2q", "lemon", "deepv4lue", "hunter2", "hunter3", "s3cr3tpass", "abc123def456",
+                       "glpat-", "tiger", "482913", "7731", "4111 1111", "123-45-6789", "k3yz9", "Tr0ub4"):
+            self.assertNotIn(secret, blob)
 
 
 # ---------- safety and robustness ----------

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 import traceback
 
@@ -172,8 +173,16 @@ def stop(root: str, inp: dict) -> None:
                         item["unresolved"] = True
                         left.append("%s:%d %s" % (item["file"], item["line"], state))
             rt["asked"] = []
-            if left:
-                _out({"systemMessage": "never-say-it-twice: left unresolved: " + "; ".join(left)})
+            note = {"systemMessage": "never-say-it-twice: left unresolved: " + "; ".join(left)} if left else {}
+            # A line flagged during this turn (a lesson just kept names the line that teaches the failing command)
+            # hasn't been asked yet: ask it once now. Every item is asked at most once, so this can't loop.
+            keys, asks = _repair_asks(root, rt)
+            if asks:
+                rt["prompted"].extend(keys)
+                rt["asked"] = keys
+                note.update(decision="block", reason="never-say-it-twice, before you finish:\n- " + "\n- ".join(asks))
+            if note:
+                _out(note)
             return
         asks, keys = [], []
         p = engine.pending_capture(rt, session)
@@ -183,7 +192,7 @@ def stop(root: str, inp: dict) -> None:
                         "with `nsit add \"<rule>\" --why ... --quote \"<their exact words>\"` (plus --paths/--commands/"
                         "--tasks, --until, --block-cmd/--block-path as they apply), or run `nsit skip --reason \"...\"` "
                         "if it was a one-off.")
-        for f, w in engine.lesson_pairs(rt, session):
+        for f, w in engine.lesson_pairs(rt, session, root):
             k = "lesson:" + f["id"]
             if k in rt["prompted"]:
                 continue
@@ -192,23 +201,32 @@ def stop(root: str, inp: dict) -> None:
                         "`nsit learn --failed %s --worked %s --lesson \"<how it works, as one instruction>\" --why "
                         "\"...\"`. If it was a fluke or a different job, run `nsit dismiss %s --reason \"...\"`." % (
                             f["cmd"], f.get("signal") or "failed", w["cmd"], f["id"], w["id"], f["id"]))
-        for item in (rt.get("repairs") or []) + (rt.get("stale") or []):
-            k = item.get("key")
-            if not k or k in rt["prompted"] or item.get("done") or item.get("unresolved"):
-                continue
-            if _repair_state(root, item) == "done":
-                item["done"] = True
-                continue
-            keys.append(k)
-            want = item.get("suggestion") or item.get("expect")
-            fix = " Correct it to use `%s`." % want if want else ""
-            asks.append("%s:%d is out of date: %s.%s Fix the line in place (don't add a second, contradicting line; "
-                        "don't just delete it)." % (item["file"], item["line"], item["problem"], fix))
+        k2, a2 = _repair_asks(root, rt)
+        keys, asks = keys + k2, asks + a2
         if not asks:
             return
         rt["prompted"].extend(keys)
         rt["asked"] = keys
     _out({"decision": "block", "reason": "never-say-it-twice, before you finish:\n- " + "\n- ".join(asks)})
+
+
+def _repair_asks(root: str, rt: dict) -> tuple:
+    """Outdated instruction lines not yet asked about: (keys, asks)."""
+    keys, asks = [], []
+    for item in (rt.get("repairs") or []) + (rt.get("stale") or []):
+        k = item.get("key")
+        if not k or k in rt["prompted"] or item.get("done") or item.get("unresolved"):
+            continue
+        if _repair_state(root, item) == "done":
+            item["done"] = True
+            continue
+        keys.append(k)
+        want = item.get("suggestion") or item.get("expect")
+        fix = " Correct it to use `%s`." % want if want else ""
+        asks.append("%s:%d is out of date: %s.%s Fix the line in place now (don't add a second, contradicting line; "
+                    "don't just delete it)." % (
+                        item["file"], item["line"], item["problem"], fix))
+    return keys, asks
 
 
 def _repair_state(root: str, item: dict) -> str:
@@ -230,16 +248,22 @@ def _repair_state(root: str, item: dict) -> str:
             in_block = False
         elif not in_block:
             mine.append(st)
-    if (item.get("text") or "").strip() in mine:
+    if item.get("line_hash"):
+        still = item["line_hash"] in {short_hash(ln) for ln in mine}
+    else:
+        still = (item.get("text") or "").strip() in mine
+    if still:
         return "still says `%s`" % item["ref"]
     want = item.get("suggestion") or item.get("expect")
     if not want:
         return "done"
+    seen = set(item.get("seen") or [])
+    fresh = [ln for ln in mine if short_hash(ln) not in seen]  # only a line written since counts as the fix
     if item.get("kind") == "command" or item.get("expect"):
-        ok = any(engine.matching.command_in_line(want, ln) for ln in mine)
+        ok = any(engine.matching.command_in_line(want, ln) for ln in fresh)
     else:
-        ok = any(want in ln for ln in mine)
-    return "done" if ok else "was removed but nothing says `%s` instead" % want
+        ok = any(re.search(r"(?<![\w./-])%s(?![\w.-])" % re.escape(want.rstrip("/")), ln) for ln in fresh)
+    return "done" if ok else "was removed but no corrected line says `%s` instead" % want
 
 
 def _fingerprint_ids(inp: dict, root: str) -> None:

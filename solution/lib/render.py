@@ -50,7 +50,7 @@ def scope_phrase(r: dict) -> str:
     if sc.get("paths"):
         parts.append("files " + ", ".join("`%s`" % p for p in sc["paths"]))
     if sc.get("commands"):
-        parts.append("before " + ", ".join("`%s`" % c for c in sc["commands"]))
+        parts.append("running " + ", ".join("`%s`" % c for c in sc["commands"]))
     if sc.get("tasks"):
         parts.append("tasks about " + ", ".join(sc["tasks"]))
     return "; ".join(parts) or "the whole project"
@@ -110,8 +110,11 @@ def _digest(lines: list) -> str:
     return short_hash("\n".join(lines), n=8)
 
 
-def _write_if_changed(path: str, text: str) -> bool:
-    text = scrub(text, _root_of(path))
+def _write_if_changed(path: str, text: str, scrub_all: bool = True) -> bool:
+    """scrub_all=False for a file that also holds the person's text: then only the generated lines (already scrubbed
+    by the caller) are touched, and their own words are never rewritten."""
+    if scrub_all:
+        text = scrub(text, _root_of(path))
     try:
         with open(path, encoding="utf-8") as fh:
             if fh.read() == text:
@@ -143,7 +146,7 @@ def _render_claude_md(root: str, led: dict) -> None:
     if not rules and not had_block:
         return
     if rules:
-        body = [rule_line(r) for r in rules]
+        body = [scrub(rule_line(r), root) for r in rules]
         block = [
             "%s rules=%s: written from .claude/nsit/ledger.json; change rules with `nsit`, not by hand -->"
             % (BLOCK_BEGIN, _digest(body)),
@@ -159,7 +162,7 @@ def _render_claude_md(root: str, led: dict) -> None:
             os.remove(path)
         return
     if os.path.exists(path) or rules:
-        _write_if_changed(path, text)
+        _write_if_changed(path, text, scrub_all=False)
 
 
 def _render_rule_files(root: str, led: dict) -> None:
@@ -213,7 +216,7 @@ def _render_in_place(root: str, led: dict) -> None:
             if r and r.get("placement"):
                 if r.get("status") in LIVE:
                     indent = re.match(r"^(\s*)", line).group(1)
-                    new = indent + rule_line(r)
+                    new = indent + scrub(rule_line(r), root)
                     changed |= new != line
                     out.append(new)
                 else:
@@ -221,7 +224,7 @@ def _render_in_place(root: str, led: dict) -> None:
                 continue
             out.append(line)
         if changed:
-            atomic_write(os.path.join(root, rel), scrub("\n".join(out), root))
+            atomic_write(os.path.join(root, rel), "\n".join(out))  # the person's lines are left exactly as they are
 
 
 def decisions_md(led: dict) -> str:

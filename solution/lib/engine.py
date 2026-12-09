@@ -29,7 +29,14 @@ SPEAKER_NOT_STATED = "speaker not stated"
 # ---------- small helpers ----------
 
 def _words(s: str) -> list:
-    return re.findall(r"[a-z0-9_./@:+-]+", (s or "").lower().replace("’", "'"))
+    """Lower-case words, keeping dots and slashes inside them (build.js, src/routes) but not at their edges, so
+    "lockfile." at the end of the person's sentence matches "lockfile" at the end of a quote."""
+    out = []
+    for w in re.findall(r"[a-z0-9_./@:+-]+", (s or "").lower().replace("’", "'")):
+        w = w.strip(".:/-+@")
+        if w:
+            out.append(w)
+    return out
 
 
 def _norm(s: str) -> str:
@@ -84,6 +91,25 @@ def grounded(quote: str, rt: dict, root: str | None = None) -> dict | None:
         if qs in " %s " % " ".join(_words(p.get("text", ""))):
             return p
     return None
+
+
+_STOPWORDS = {"the", "and", "for", "with", "this", "that", "are", "was", "were", "you", "our", "your", "its", "but",
+              "not", "use", "using", "please", "now", "here", "there", "all", "any", "can", "will", "just", "also",
+              "into", "from", "then", "than", "when", "what", "have", "has", "had", "should", "must", "always",
+              "never", "don", "dont", "does", "did", "okay", "thanks", "thank", "sure", "yes", "let", "lets"}
+_PROHIBIT_CUE = re.compile(r"(?i)\b(never|don'?t|do not|dont|no more|not|stop|avoid|alone|freeze|frozen|forbid\w*|"
+                           r"ban(?:ned)?|must ?n[o']t|shouldn'?t|should not|only|instead|rather than|without|hands off|"
+                           r"off[- ]limits|keep out|no)\b")
+_END_CUE = re.compile(r"(?i)\b(no longer|anymore|any more|can now|you can|go ahead|(?:is|it'?s|are) (?:fine|ok|okay)|"
+                      r"allowed|ok(?:ay)? to|lift\w*|unfreez\w*|unblock\w*|done with|drop|remove|forget|"
+                      r"(?:does ?n[o']t|doesn'?t) apply|not needed|no need|stop blocking|ignore|is over|ended|finished|"
+                      r"scrap|cancel\w*|revert|undo|is off|turned off|feel free)\b")
+_RULE_WORDS = re.compile(r"(?i)\b(rule|freeze|block|restriction|ban)\b")
+
+
+def _content(text: str) -> set:
+    """Loose stems of the meaningful words: what a quote and a rule must share to be about the same thing."""
+    return {w[:5] for w in re.findall(r"[a-z0-9]+", (text or "").lower()) if len(w) >= 3 and w not in _STOPWORDS}
 
 
 def _event_once(r: dict, event_id: str | None) -> bool:
@@ -144,10 +170,20 @@ def add_rule(root: str, led: dict, rt: dict, text: str, why: str = "", quote: st
     block_paths = [p.strip() for p in block_paths or [] if p.strip()]
     paths = list(paths or []) or list(block_paths)
     prompt = grounded(quote, rt, root) if quote and not inferred else None
+    about = " ".join([text, key or ""] + list(block_cmds) + list(block_paths))
+    if prompt and (len(_words(quote)) < 2 or not (_content(quote) & _content(about))):
+        prompt = None
+        msgs.append("The quote is in the person's messages but doesn't say this rule (it must be their words about "
+                    "it, not any phrase they wrote), so this is kept as inferred.")
+        quote_unrelated = True
+    else:
+        quote_unrelated = False
     if inferred:
         evidence = "inferred"
     elif prompt:
         evidence = "explicit"
+    elif quote_unrelated:
+        evidence = "inferred"
     else:
         evidence = "inferred"
         msgs.append("The quote is not word for word in any of the person's messages this session, so this is kept "
@@ -158,9 +194,23 @@ def add_rule(root: str, led: dict, rt: dict, text: str, why: str = "", quote: st
     until = conditions.snapshot(conditions.parse(until_raw), root) if until_raw else None
     scope = _scope(paths, commands, tasks)
     key = (key or slug_key(text)).strip().lower()
-    enforcement = "block" if (block_cmds or block_paths) and evidence == "explicit" else "remind"
+    same_text = [r for r in live_rules(led) if r.get("key") == key and _same_scope(r.get("scope"), scope)
+                 and _norm(r["text"]) == _norm(text) and not r.get("conflicts_with")]
+    inherited = False
+    if same_text and not (block_cmds or block_paths):
+        # the same rule said again without its block: the block stands (only `nsit retire` lifts it)
+        chk = same_text[0].get("check") or {}
+        block_cmds, block_paths = list(chk.get("commands") or []), list(chk.get("paths") or [])
+        inherited = bool(block_cmds or block_paths)
+    if same_text and not until_raw and same_text[0].get("until"):
+        until = same_text[0]["until"]
+    forbids = bool(_PROHIBIT_CUE.search(quote or "")) or inherited
+    enforcement = "block" if (block_cmds or block_paths) and evidence == "explicit" and forbids else "remind"
     if (block_cmds or block_paths) and evidence != "explicit":
         msgs.append("Not enforced as a block: only the person's own explicit words can create a block.")
+    elif (block_cmds or block_paths) and not forbids:
+        msgs.append("Not enforced as a block: the quoted words don't forbid anything (no \"never\", \"don't\", "
+                    "\"leave ... alone\", \"only\", \"instead\"...). Quote the words where the person rules it out.")
     source = {"kind": "user" if evidence == "explicit" else "claude",
               "ref": ("prompt %s" % prompt.get("id")) if prompt else "Claude's reading of the conversation"}
 
@@ -194,9 +244,17 @@ def add_rule(root: str, led: dict, rt: dict, text: str, why: str = "", quote: st
     targets += [r for r in live_rules(led) if r is not new and r not in targets and r.get("key") == key
                 and _same_scope(r.get("scope"), scope)]
     for old in targets:
-        if AUTH.get(evidence, 1) >= AUTH.get(old.get("evidence"), 1):
+        lifts_block = old.get("enforcement") == "block" and new.get("enforcement") != "block" and \
+            not _END_CUE.search(quote or "") and not _PROHIBIT_CUE.search(quote or "")
+        if AUTH.get(evidence, 1) >= AUTH.get(old.get("evidence"), 1) and not lifts_block:
             _supersede(old, new, "replaced by %s" % new["id"])
             msgs.append("Replaced %s (%s)." % (old["id"], old["text"]))
+        elif lifts_block:
+            new["status"] = "unresolved"
+            new["conflicts_with"] = old["id"]
+            new["unresolved_reason"] = "would lift %s's block, but the quoted words don't end or change it" % old["id"]
+            msgs.append("Kept as unresolved: it would lift the block of %s, and the quote doesn't say the person ended "
+                        "it. Quote their words lifting it, or use `nsit retire`." % old["id"])
         else:
             new["status"] = "unresolved"
             new["conflicts_with"] = old["id"]
@@ -226,7 +284,7 @@ def add_rule(root: str, led: dict, rt: dict, text: str, why: str = "", quote: st
 
 
 def _same_terms(r: dict, until: dict | None, block_cmds: list, block_paths: list) -> bool:
-    ru, nu = r.get("until") or {}, until or {}
+    ru, nu = r.get("until") or {}, (until or r.get("until") or {})
     if (ru.get("kind"), ru.get("arg")) != (nu.get("kind"), nu.get("arg")):
         return False
     chk = r.get("check") or {}
@@ -259,12 +317,10 @@ def _replace_line(root: str, led: dict, new: dict, spec: str) -> str:
     for r in live_rules(led):
         if r.get("evidence") == "doc" and (r.get("source") or {}).get("line_text") == old_text:
             _supersede(r, new, "its line in %s was replaced by %s" % (rel, new["id"]))
-    lines[n - 1] = indent + render.rule_line(new)
+    lines[n - 1] = indent + scrub(render.rule_line(new), root)
     from store import atomic_write
 
-    from scrub import scrub
-
-    atomic_write(os.path.join(root, rel), scrub("\n".join(lines), root))
+    atomic_write(os.path.join(root, rel), "\n".join(lines))  # only the replaced line is the plugin's
     return "Replaced %s:%d in place." % (rel, n)
 
 
@@ -277,10 +333,21 @@ def _mark_capture_done(rt: dict, how: str) -> None:
 
 # ---------- lessons from failures ----------
 
-# Zero tests is never a pass. "10 passing" is not "0 passing".
-_NO_TESTS = re.compile(r"(?i)(collected 0 items|no tests ran|no tests found|no test files|(?<!\d)ran 0 tests|"
-                       r"(?<!\d)0 passing|no tests to run|testing: warning: no tests|(?<!\d)0 tests? (?:passed|run)|"
-                       r"no test suites found|tests:\s+0 total)")
+# Zero tests is never a pass. "10 passing" is not "0 passing"; one Go package with [no test files] among packages
+# that ran tests is not zero either: a zero-test signal counts only when nothing shows a test ran.
+_NO_TESTS = re.compile(r"(?im)(collected 0 items|no tests ran|no tests found|no test files|(?<![\d.])ran 0 tests|"
+                       r"(?<![\d.])0 passing|no tests to run|testing: warning: no tests|(?<![\d.])0 tests? (?:passed|run)|"
+                       r"no test suites found|tests:\s+0 total|running 0 tests|(?<![\d.])0 examples?\b|"
+                       r"no tests executed|tests run: 0\b|^# tests 0\b|no test is available|(?<![\d.])0 tests?, |"
+                       r"executed 0 tests?|(?<![\d.|])0 passed\b|test files\s+0\b)")
+_SOME_TESTS = re.compile(r"(?im)((?<![\d.])[1-9]\d* (?:passed|passing|tests? passed|examples?\b|tests?, |tests? completed|"
+                         r"specs?\b)|\bran [1-9]\d* tests?|^# (?:pass|tests) [1-9]|tests run: [1-9]|executed [1-9]\d* tests?|"
+                         r"^ok\s+\S+\s+(?:\(cached\)|[\d.]+m?s)(?![^\n]*no tests to run)|tests:\s+[1-9]\d* passed|"
+                         r"running [1-9]\d* tests?|^PASS\s+\S|collected [1-9]\d* items?)")
+
+
+def ran_zero_tests(output: str) -> bool:
+    return bool(_NO_TESTS.search(output or "")) and not _SOME_TESTS.search(output or "")
 # What a failure says, as a fixed label. The plugin keeps the label, never the command's output, so nothing the
 # output contained (a PIN, a token, a customer's data) can end up on disk. First match wins.
 _SIGNALS = [
@@ -293,7 +360,7 @@ _SIGNALS = [
      "command", "the project uses a different tool"),
     (re.compile(r"(?i)(needs an interactive terminal|requires a tty|not a tty|stdin is not a terminal|watch mode)"),
      "command", "needs an interactive terminal"),
-    (_NO_TESTS, "no-tests", "no tests ran"),
+    (re.compile(r"(?!)"), "no-tests", "no tests ran"),  # decided by ran_zero_tests(), below
     (re.compile(r"(?i)(missing script|unknown command|unknown option|unrecognized option|no such option|usage:|"
                 r"Usage Error|no rule to make target)"), "command", "unknown command, script or option"),
     (re.compile(r"(?i)(no such file or directory|file or directory not found|ENOENT|could not find|does not exist|"
@@ -339,6 +406,8 @@ def _ops_of(cmd: str) -> set:
 
 def classify_failure(text: str) -> tuple:
     """-> (kind, label). kind: transient | command | no-tests | checks | unknown."""
+    if ran_zero_tests(text) and not _SIGNALS[0][0].search(text or ""):
+        return "no-tests", "no tests ran"
     for pat, kind, label in _SIGNALS:
         if pat.search(text or ""):
             return kind, label
@@ -388,7 +457,7 @@ def learn(root: str, led: dict, rt: dict, failed_id: str, worked_id: str, lesson
     if not w:
         reasons.append("no recorded success %s" % worked_id)
     if f and w:
-        if f.get("cwd") != w.get("cwd"):
+        if job_dir(f["cmd"], f.get("cwd"), root) != job_dir(w["cmd"], w.get("cwd"), root):
             reasons.append("the two commands ran in different folders")
         if w.get("ts", "") < f.get("ts", ""):
             reasons.append("the working command ran before the failure")
@@ -410,11 +479,11 @@ def learn(root: str, led: dict, rt: dict, failed_id: str, worked_id: str, lesson
     blocks = bool(promoted and pattern and f.get("kind") in WRONG_COMMAND)
     head = pattern or (matching.head_of(f["cmd"]) if f else "")
     key = (key or ("cmd:" + head if head else slug_key(lesson))).lower()
-    cwd_rel = f.get("cwd") if f else "."
+    cwd_rel = (job_dir(f["cmd"], f.get("cwd"), root) or "(unknown)") if f else "."
     ref = ("`%s` failed (%s) and then `%s` worked, in %s, %s" % (
         f["cmd"], f.get("signal") or f.get("kind") or "failed", w["cmd"], cwd_rel, f.get("ts", "")[:10])
         if f and w else "incomplete evidence")
-    folder = cwd_rel if cwd_rel not in (".", "", "(outside the project)") else None
+    folder = cwd_rel if cwd_rel and cwd_rel not in (".", "") and not cwd_rel.startswith("(") else None
     new = _new_rule(led, root, key=key, text=lesson, why=why, who="observed by the plugin",
                     source={"kind": "observed", "ref": ref, "failed": failed_id, "worked": worked_id},
                     evidence="observed" if promoted else "inferred",
@@ -449,7 +518,8 @@ def learn(root: str, led: dict, rt: dict, failed_id: str, worked_id: str, lesson
                 continue
             item = {"file": x["file"], "line": x["line"], "text": x["text"], "ref": head, "kind": "command",
                     "problem": "`%s` fails in this project; `%s` works" % (head, w["cmd"]), "rule": new["id"],
-                    "expect": matching.head_of(w["cmd"], max_words=6), "key": "repair:%s:%s" % (x["file"], head)}
+                    "expect": " ".join(_main_command(w["cmd"]))[:160], "key": "repair:%s:%s" % (x["file"], head),
+                    "line_hash": short_hash(x["text"].strip()), "seen": line_hashes(root, x["file"])}
             if not any(r.get("key") == item["key"] for r in rt["repairs"]):
                 rt["repairs"].append(item)
             msgs.append("Correct this line (don't delete it): %s:%d: %s" % (x["file"], x["line"], x["text"][:160]))
@@ -480,9 +550,18 @@ def retire(root: str, led: dict, rt: dict, rid: str, reason: str, quote: str = "
         return "No rule %s." % rid
     if r.get("status") not in LIVE + ("candidate",):
         return "%s already ended (%s)." % (rid, r["status"])
-    if r.get("evidence") in ("explicit", "doc") and not grounded(quote, rt, root):
-        return ("Refused: %s was set by the person, so only they can end it. Pass --quote with their words "
-                "saying it no longer applies." % rid)
+    if r.get("evidence") in ("explicit", "doc"):
+        p = grounded(quote, rt, root)
+        made_by = ((r.get("source") or {}).get("ref") or "").replace("prompt ", "")
+        ok = p and p.get("id") != made_by and _norm(quote) not in _norm(r.get("quote") or "") \
+            and _END_CUE.search(quote or "") and (
+                _content(quote) & _content(" ".join([r.get("text", ""), r.get("key", "")] +
+                                                    list((r.get("check") or {}).get("commands") or [])))
+                or _RULE_WORDS.search(quote or "") or rid in (quote or ""))
+        if not ok:
+            return ("Refused: %s was set by the person, so only they can end it. Pass --quote with their own words "
+                    "from a later message saying this rule no longer applies (\"you can force-push now\", \"the "
+                    "freeze is over\")." % rid)
     _end(r, "expired", (reason or "ended") + (' (the person: "%s")' % quote if quote else ""))
     return "Ended %s." % rid
 
@@ -518,8 +597,12 @@ def maintain(root: str, led: dict, rt: dict) -> list:
                 continue
             kind = scan.classify_target(target)
             folder = os.path.dirname(rel) if not rel.startswith(".claude/") else ""
-            if kind == "path" and folder and not target.startswith(folder + "/") and not target.startswith("/"):
-                target = folder + "/" + target.lstrip("./")  # `generated/` in mobile/CLAUDE.md is mobile/generated/
+            if kind == "path":
+                target = re.sub(r"^(\./)+", "", target)
+                if target.endswith("/"):
+                    target += "**"  # `generated/` = the folder and everything in it
+                if folder and not target.startswith(folder + "/") and not target.startswith("/"):
+                    target = folder + "/" + target  # `.env` in mobile/CLAUDE.md is mobile/.env
             m = re.search(r"(?i)\b(?:because|since|as|so that)\b(.+)$", text)
             _new_rule(led, root, key=k, text=re.sub(r"^\s*[-*+]\s*", "", text.strip()),
                       why=m.group(1).strip(" .") if m else "written in %s; the reason isn't stated there" % rel,
@@ -562,6 +645,9 @@ def maintain(root: str, led: dict, rt: dict) -> list:
         it["key"] = "stale:%s:%s" % (it["file"], it["ref"])
         if it["key"] in old:
             it["prompted"] = old[it["key"]].get("prompted")
+            it["seen"] = old[it["key"]].get("seen")
+        it.setdefault("seen", None) or it.update(seen=line_hashes(root, it["file"]))
+        it["line_hash"] = short_hash(it["text"].strip())
         items.append(it)
     rt["stale"] = items
     for it in items:
@@ -621,17 +707,18 @@ def pre_tool(root: str, led: dict, rt: dict, tool: str, tool_input: dict, event_
         p = tool_input.get("file_path") or tool_input.get("notebook_path")
         if p:
             paths.append(p)
-    elif cmd:
-        paths = matching.bash_write_targets(cmd)
+    here = rel_cwd(root, cwd)
+    here = None if here.startswith("(") else here
+    if cmd:
+        paths = matching.bash_write_targets(cmd, here, root)
+    hits = matching.target_hits if cmd else matching.path_matches  # rm -rf app touches app/checkout/**
     for p in paths:
         generated = matching.path_matches(GENERATED_RULE_FILES, p, root, cwd) and \
             scan.is_owned_file(root, matching.rel_to_root(p, root, cwd) or "")
-        if matching.path_matches(INTERNAL_PATHS, p, root, cwd) or generated:
+        if hits(INTERNAL_PATHS, p, root, cwd) or generated:
             deny.append("never-say-it-twice: `%s` is written by the plugin. Change rules with `nsit` "
                         "(nsit add / retire / list), not by editing the file." % p)
             return deny, ctx, False
-    here = rel_cwd(root, cwd)
-    here = None if here.startswith("(") else here
     for r in live_rules(led):
         if r.get("conflicts_with"):
             continue  # waits for the person; never acted on next to the rule it contradicts
@@ -639,10 +726,10 @@ def pre_tool(root: str, led: dict, rt: dict, tool: str, tool_input: dict, event_
         dirs = matching.static_dirs((r.get("scope") or {}).get("paths"))
 
         def runs_here(pattern: str) -> bool:
-            return any(matching.inside(d, dirs) for d in matching.run_dirs(pattern, cmd, here))
+            return any(matching.inside(d, dirs) for d in matching.run_dirs(pattern, cmd, here, root))
 
         hit = bool(cmd and any(runs_here(c) for c in chk.get("commands") or [])) or \
-            bool(paths and chk.get("paths") and any(matching.path_matches(chk["paths"], p, root, cwd) for p in paths))
+            bool(paths and chk.get("paths") and any(hits(chk["paths"], p, root, cwd) for p in paths))
         moment = bool(cmd and any(runs_here(c) for c in (r.get("scope") or {}).get("commands") or []))
         if not hit and not moment:
             continue
@@ -736,7 +823,7 @@ def outcome(cmd: str, output: str, exited_nonzero: bool) -> dict:
             target, masked = m, True
     m = re.search(r"(?i)exit code (\d+)", output or "")
     code = int(m.group(1)) if m else None
-    zero = is_test_command(target) and bool(_NO_TESTS.search(output or ""))
+    zero = is_test_command(target) and ran_zero_tests(output)
     if exited_nonzero or masked or zero:
         kind, signal = classify_failure(output)
         if zero and kind != "transient":
@@ -764,6 +851,11 @@ def record_success(root: str, rt: dict, event_id: str, cmd: str, cwd: str, sessi
     return item
 
 
+def line_hashes(root: str, rel: str) -> list:
+    """Fingerprints of a file's lines now, so a later check can tell a corrected line from one that was there before."""
+    return sorted({short_hash(ln.strip()) for ln in scan.read_lines(root, rel) if ln.strip()})
+
+
 def forget_sessions(rt: dict, keep: str | None = None, drop: str | None = None) -> None:
     """Prompts and commands are needed only inside their own session (quotes are checked against this session's
     messages; a lesson pairs a failure and a fix from one session). Nothing of them is kept across sessions."""
@@ -772,15 +864,25 @@ def forget_sessions(rt: dict, keep: str | None = None, drop: str | None = None) 
                    if (keep is None or x.get("session") == keep) and (drop is None or x.get("session") != drop)]
 
 
-def lesson_pairs(rt: dict, session: str) -> list:
+def job_dir(cmd: str, cwd_rel: str | None, root: str | None = None) -> str | None:
+    """The folder the command's real work runs in: `cd api && npm test` from the root -> `api`."""
+    for words, folder, _o in matching.walk(cmd, cwd_rel or ".", root):
+        if os.path.basename(words[0]) not in _NOT_THE_JOB and os.path.basename(words[0]) != "popd":
+            return folder
+    return cwd_rel
+
+
+def lesson_pairs(rt: dict, session: str, root: str | None = None) -> list:
     """Failures this session that a different command of the same kind later fixed, not yet handled.
     Only failures that show the command itself was wrong count."""
     pairs = []
     for f in rt["failures"]:
         if f.get("session") != session or f.get("handled") or f.get("kind") not in WRONG_COMMAND:
             continue
+        fdir = job_dir(f["cmd"], f.get("cwd"), root)
         for w in rt["successes"]:
-            if w.get("session") != session or w.get("ts", "") < f.get("ts", "") or w.get("cwd") != f.get("cwd"):
+            if w.get("session") != session or w.get("ts", "") < f.get("ts", "") or \
+                    job_dir(w["cmd"], w.get("cwd"), root) != fdir:
                 continue
             if _norm(w["cmd"]) == _norm(f["cmd"]):
                 f["handled"] = "passed on retry"

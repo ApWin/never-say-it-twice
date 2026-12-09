@@ -27,7 +27,9 @@ and anything containing a secret. Never put a key, token, password or `.env` val
 | "Maria decided we drop Python 3.8 support" | add `--who "Maria (as reported by the person)"` |
 
 - **--quote** is the person's exact words, copied as one unbroken piece of their message in this session (don't reword, reorder or
-  stitch parts together; a shorter exact piece is fine). Without it the rule is only "inferred": a reminder that can never block.
+  stitch parts together; a shorter exact piece is fine). Quote the part that says the rule, not any phrase they wrote: for a block,
+  include their words that rule it out ("never npm", "leave build.js alone"). Without it the rule is only "inferred": a reminder
+  that can never block.
 - **--who** only when a name was given ("Maria decided…", "I'm Sam"). Don't guess: without it the record says "speaker not stated".
 - **--why**: their reason. If they gave none, write `not stated`. Don't invent one.
 - **Where it applies**: `--paths` for folders and files (loaded only when you work there), `--commands` for a moment before a command,
@@ -45,7 +47,9 @@ A rule for a narrower scope (one package, one folder) does not replace a project
 
 ## When a rule ends
 
-If the person says it no longer applies: `nsit retire r-0007 --reason "..." --quote "<their words>"`.
+If the person says it no longer applies: `nsit retire r-0007 --reason "..." --quote "<their words>"`, quoting the later message
+where they end it ("you can force-push now", "the freeze is over"). Their original words, or a request to do the blocked thing,
+are not enough: ask them.
 Rules with a checkable `--until` end by themselves; you'll be told at session start.
 
 ## After a failure

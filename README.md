@@ -32,12 +32,12 @@ Every failure the challenge names is a missing field on a loose line of text. Th
 
 | Job | How |
 |---|---|
-| **Remember what was agreed, and why** | A `UserPromptSubmit` hook spots a decision in passing and asks Claude to record it with `nsit add`, quoting the person. The quote must be an unbroken part of what the person typed this session (a reworded or reordered quote fails); without it the rule is only "inferred" and can never block. The speaker is recorded only when named, otherwise "speaker not stated", never guessed from git. A `Stop` hook won't let the turn end (once) until the decision is recorded or explicitly skipped. |
-| **Know when a rule stops applying** | Rules carry a checkable end: `merged:<branch>`, `tag:<pattern>`, `date:`, `exists:`/`gone:<path>`, `contains:<file>:<text>`. Checked at session start and again right before a matching action. A branch with no new commits isn't mistaken for merged. An end that can't be checked keeps the rule in force, marked *unresolved*. Extending a rule's end (`tag:v2` to `tag:v3`) replaces it; it is not a restatement. At session start every path and command in backticks in the instruction files is checked (paths that git shows once existed; `npm run x`/`pnpm x`/`make x` against package.json and the Makefile); a moved path comes with its new location from git's rename history. |
-| **Apply a rule only where it belongs** | Folder rules go to `.claude/rules/nsit-*.md` with `paths:` front matter, so Claude Code loads them only when Claude touches matching files. Command rules ("before `git push`…") pause that command once with the rule. Task rules ("in a release…") arrive only with a prompt about that task. Only truly project-wide rules go in `CLAUDE.md`. A prohibition written in `mobile/CLAUDE.md`, a rule given `--paths`, or a lesson learned in `web/` is enforced only for commands that run there (following `cd`). |
+| **Remember what was agreed, and why** | A `UserPromptSubmit` hook spots a decision in passing and asks Claude to record it with `nsit add`, quoting the person. The quote must be an unbroken part of what the person typed this session (a reworded or reordered quote fails) and be about the rule ("thanks" isn't); without it the rule is only "inferred" and can never block. A block also needs words that rule something out ("never", "leave … alone"). The speaker is recorded only when named, otherwise "speaker not stated", never guessed from git. A `Stop` hook won't let the turn end (once) until the decision is recorded or explicitly skipped. |
+| **Know when a rule stops applying** | Rules carry a checkable end: `merged:<branch>`, `tag:<pattern>`, `date:`, `exists:`/`gone:<path>`, `contains:<file>:<text>`. Checked at session start and again right before a matching action. A branch with no work of its own (created later, or reset to main) isn't mistaken for merged, and a merge of `build-fix` doesn't end `merged:ui`. An end that can't be checked keeps the rule in force, marked *unresolved*. Extending a rule's end (`tag:v2` to `tag:v3`) replaces it; it is not a restatement. At session start every path and command in backticks in the instruction files is checked (paths that git shows once existed; `npm run x`/`pnpm x`/`make x` against package.json and the Makefile); a moved path comes with its new location from git's rename history. |
+| **Apply a rule only where it belongs** | Folder rules go to `.claude/rules/nsit-*.md` with `paths:` front matter, so Claude Code loads them only when Claude touches matching files. Command rules ("before `git push`…") pause that command once with the rule. Task rules ("in a release…") arrive only with a prompt about that task. Only truly project-wide rules go in `CLAUDE.md`. A prohibition written in `mobile/CLAUDE.md`, a rule given `--paths`, or a lesson learned in `web/` is enforced only for commands that run there (following `cd`, absolute `cd`, `pushd`/`popd` and `(subshells)`). |
 | **Learn from what went wrong** | Failed and successful commands are recorded. A failure followed by a *different* command that works, in the same folder and session, for the same kind of job (test, build, install…), triggers a `Stop` reminder to keep the lesson with `nsit learn`. It is promoted only on that evidence; network blips and plain failing tests stay candidates, and a run that collected zero tests is a failure, never the fix. A lesson blocks only when the failure shows the command was wrong, and only the narrowest form that doesn't also match what worked (`pytest tests/legacy`, never `pytest`); otherwise it's a reminder. If the failing command is written in an instruction file, Claude is made to correct that line. |
 | **Keep the instructions clean** | Every rule has a key. Same key and same scope replaces the old rule; restating is a no-op; a different scope (one package, one folder) lives alongside. A hand-written line that now contradicts a rule can be replaced in place (`--replaces-line CLAUDE.md:12`). Ended and replaced rules leave the loaded files; their history stays in `DECISIONS.md`. A rule that conflicts with a stronger one waits in `DECISIONS.md` for the person; it never sits in `CLAUDE.md` next to the rule it contradicts. A stale line counts as repaired only when the file says the replacement; deleting it isn't enough. |
-| **Stop a rule being broken again** | The person's explicit "never"/"leave … alone" with a precise command or path is blocked at once by a `PreToolUse` hook, with who, when, why and the quote in the reason. Prohibitions already written in `CLAUDE.md` ("Never run `npm install`", "use `pnpm`, not `npm`") are watched: the first violation is counted and pointed out, the second is blocked. Matching is by command words and resolved paths, not substrings (`echo "npm install"` is not a violation). |
+| **Stop a rule being broken again** | The person's explicit "never"/"leave … alone" with a precise command or path is blocked at once by a `PreToolUse` hook, with who, when, why and the quote in the reason. Prohibitions already written in `CLAUDE.md` ("Never run `npm install`", "use `pnpm`, not `npm`") are watched: the first violation is counted and pointed out, the second is blocked. Matching is by command words and resolved paths, not substrings (`echo "npm install"` is not a violation); deleting or moving a folder that holds a protected path (`rm -rf app`, `cd app && rm -rf checkout`) is a violation. Saying a rule again keeps its block; only the person's words ending it lift it. |
 
 ## What it writes, and where
 
@@ -76,12 +76,15 @@ A line looks like this:
 
 The plugin keeps as little as it can: **command output is never stored** (a failure is kept as a fixed label such as "command not
 found" or "no tests ran"), commands are kept with `VAR=value` values removed, and a session's prompts and commands are dropped when
-the session ends. What is written still passes one scrubber: known key formats (Anthropic, OpenAI, GitHub, npm, AWS, Slack, Google,
-Stripe), JWTs, private keys, `NAME=value` and `--flag value` where the name says secret (PIN, OTP and passcode included), "the pin is
-4821" in prose, passwords in URLs, bearer and auth headers, long random strings, and **literal values from the project's `.env` files**:
-any length for a secret-named variable (`SERVICE_PIN=4821`), 6 characters or more otherwise. Session, tool and prompt ids are stored
-as short letter-only fingerprints, so a numeric PIN can't appear inside one by chance. A test writes a 4-digit PIN and other dummy
-secrets through prompts, failures, piped output, `VAR=value` commands, lessons and rules, then reads every file the plugin wrote.
+the session ends. What is written still passes one scrubber: known key formats (Anthropic, OpenAI, GitHub, GitLab, npm, PyPI, Hugging Face, AWS,
+Slack, Google, Stripe, SendGrid, Shopify, DigitalOcean), JWTs, private keys, `NAME=value` and `--flag value` where the name says
+secret (password, PIN, OTP, token, key, cookie, DSN…), password flags (`mysql -p…`, `docker login -p`, `sshpass -p`, `curl -u
+user:pass`), passwords in URLs, auth and cookie headers, "the staging password is …" or "the 2FA code is …" in prose, card numbers,
+SSNs, IBANs, long random strings, and **literal values from the project's `.env*` and `.envrc` files** up to 7 folders deep: any
+length for a secret-named variable (`SERVICE_PIN=4821`), 6 characters or more otherwise. It scrubs only what the plugin writes; your
+own lines in `CLAUDE.md` are never rewritten. Session, tool and prompt ids are stored as short letter-only fingerprints, so a numeric
+PIN can't appear inside one by chance. Tests write a 4-digit PIN and many other dummy secrets through prompts, failures, piped
+output, commands, lessons, `--why`/`--who` and rules, then read every file the plugin wrote.
 
 ## The `nsit` command
 
@@ -115,7 +118,7 @@ All hooks fail open: an internal error is logged (scrubbed) to `.claude/nsit/run
 
 ## Tested
 
-- `python3 -m unittest discover -s tests -v`: 44 acceptance tests that drive the hooks with the JSON Claude Code sends,
+- `python3 -m unittest discover -s tests -v`: 58 acceptance tests that drive the hooks with the JSON Claude Code sends,
   including: one decision in passing kept with who/when/why; a freeze that ends when its branch merges (and not before);
   an uncheckable end that keeps the restriction; a moved folder and a missing script flagged with the repair forced once;
   path, command and task scoping; a wrong command learned and blocked with the alternative; an unrelated success, a failing test run
@@ -129,19 +132,31 @@ All hooks fail open: an internal error is logged (scrubbed) to `.claude/nsit/run
   `CLAUDE.md`; a hand-written `nsit-team.md` left alone; a short `.env` PIN absent from every file the plugin wrote; and the
   release scenario end to end (old test path fails, new path runs 3 tests, lesson kept narrowly, line corrected in place, next
   session runs the new command) plus its zero-tests twin, where nothing may be learned.
+  After a second, adversarial review of those fixes: a quote that isn't about the rule, a bare command as a "prohibition", and
+  "thanks" lifting a block all refused; Claude unable to retire a rule with any fragment of a message; restating without the block
+  keeps it; a branch created later or reset to main not counted as merged, nor a merge of a different branch; folder deletes and
+  moves (`rm -rf app`, `git rm -r`, `mv`, `cd app && rm -rf checkout`, absolute `cd`) caught; written `generated/` and `.env`
+  prohibitions matched; `pushd`/`popd` and subshells followed; a lesson learned after `cd api` kept to `api`; zero tests recognised
+  for nine more runners and not claimed when some package ran tests; the person's text never rewritten; many secret shapes absent.
 - Real Claude Code sessions (`claude -p` with only this plugin loaded, as in `try-plugin`) on small demo projects, including the
   five-session story in `demo/SCRIPT.md`:
   a decision in passing was kept with who/why/end and blocks; the next session followed it and refused the frozen file, citing
-  who and why; after the branch merged, the next session found the freeze ended and edited the file; `npm test` failed, `pnpm test`
-  worked, the lesson was kept and a moved path in `CLAUDE.md` was corrected in place in the same turn; the next session went straight
-  to `pnpm test` with no failed command.
+  who and why; after the branch merged, the next session found the freeze ended, edited the file and corrected a moved path in
+  `CLAUDE.md`; `pnpm test` (watch mode) failed, `pnpm test:ci` worked, the lesson was kept and the `CLAUDE.md` line that taught the
+  wrong command was corrected in place in the same turn; the next session went straight to `pnpm test:ci` with no failed command.
+  Rerun from a fresh demo project after each round of review fixes.
 
 ## Limits
 
 - Deciding *whether* a remark is a lasting decision, and its key and scope, is Claude's judgement; the plugin checks the evidence and
   the write rules, not the meaning. Two rules about the same subject under different keys are not detected as a conflict.
 - Only explicit prohibitions with a precise command form or path glob are blocked. "Avoid architectural shortcuts" stays a reminder.
-- Shell writes to a protected path are caught for `rm`, `mv`, `cp`, `tee`, `sed -i`, `>`/`>>` and `git rm/mv/checkout/restore`, not every possible program.
+- Shell writes to a protected path are caught for `rm`, `mv`, `cp`/`ln`/`rsync` (destination), `tee`, `touch`, `shred`, `sed -i`,
+  `>`/`>>` and `git rm/mv/checkout/restore/clean`, following `cd`; not every possible program, and not a path built at run time.
+- `merged:<branch>` is recognised for merge commits and merged branch tips. A fast-forward or squash merge looks like any other
+  commit on main, so such a rule stays in force until the person ends it.
+- The scrubber recognises secrets by name, format and the project's `.env` files. A secret with no telltale shape, said in passing
+  without a word like "password" or "code", can't be told from ordinary text; prompts are dropped when the session ends regardless.
 - End conditions are what git and the file system can show; "when the client signs off" stays unresolved until the person ends it.
 
 ## Repository layout

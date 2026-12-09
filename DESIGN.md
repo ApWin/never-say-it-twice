@@ -41,12 +41,12 @@ An explicit rule whose end condition can't be checked stays enforced, marked unr
 
 ## Write rules (deterministic; the model only proposes)
 
-1. **Grounding.** An `explicit` record needs the person's exact words: the quote must be an unbroken part of one of their messages this session (case and punctuation aside). Swapping two words ("integer dollars, never cents" for "integer cents, never dollars") fails, though every word is there. If it isn't there, the record is downgraded to `inferred`. Text from plugin-owned files never counts as evidence, so the plugin can't corroborate itself. The speaker is recorded only when named (`--who`); otherwise "speaker not stated", never the git author.
-2. **Restate is a no-op.** Same key, same scope, same text, same end condition and same enforcement: add provenance, change nothing else. A freeze extended from `tag:v2` to `tag:v3` is a new decision and replaces the old one.
-3. **Supersede only on a real match.** Same key **and** same scope **and** at least equal authority (`explicit` 3 > `doc` = `observed` 2 > `inferred` 1). Different scope: both rules live, each where it applies. Lower authority: kept as `unresolved` conflict, old rule untouched; a conflicting rule is listed in `DECISIONS.md` but never given to Claude as an instruction or acted on until the person decides.
+1. **Grounding.** An `explicit` record needs the person's exact words: the quote must be an unbroken part of one of their messages this session (case and punctuation aside). Swapping two words ("integer dollars, never cents" for "integer cents, never dollars") fails, though every word is there. If it isn't there, the record is downgraded to `inferred`. Text from plugin-owned files never counts as evidence, so the plugin can't corroborate itself. The quote must also be about the rule: two or more words, sharing a meaningful word with the rule, its key or what it blocks ("thanks" or "please run npm install" can't make a rule explicit). A block needs a quote that rules something out ("never", "don't", "leave … alone", "only", "instead"…). The speaker is recorded only when named (`--who`); otherwise "speaker not stated", never the git author.
+2. **Restate is a no-op.** Same key, same scope, same text, same end condition and same enforcement: add provenance, change nothing else. Saying the rule again without its end or block keeps them. A freeze extended from `tag:v2` to `tag:v3` is a new decision and replaces the old one. A new rule that would lift a block replaces it only if the quote ends or changes it ("you can force-push now"); otherwise it waits as a conflict.
+3. **Supersede only on a real match.** Same key **and** same scope **and** at least equal authority (`explicit` 3 > `doc` = `observed` 2 > `inferred` 1). Different scope: both rules live, each where it applies. Lower authority: kept as `unresolved` conflict, old rule untouched; a conflicting rule is listed in `DECISIONS.md` but never given to Claude as an instruction or acted on until the person decides. Ending a rule the person set (`nsit retire`) needs their words from a later message saying it ended; the words that made the rule, or any phrase they happened to write, don't count.
 4. **Idempotent events.** Every hook event has a stable id (`tool_use_id`, prompt hash). An id is processed once: no double counts, no double supersedes, no repeated repair requests.
 5. **Recoverable writes.** Schema version, file lock, write-to-temp-then-rename, and a generation number stamped into every generated file. Any mismatch is repaired by regenerating plugin-owned content only.
-6. **No secrets.** Command output is never stored: a failure is kept as a fixed label ("command not found", "no tests ran", ...). Commands are kept with `VAR=value` values removed, and a session's prompts and commands are dropped when it ends. One scrubber still runs on every string before any write: known key formats, `key=value` and `--flag value` secrets (PIN, OTP and passcode included), "the pin is 4821" in prose, URLs with passwords, bearer tokens, JWTs, private keys, long random strings, and literal values from the project's `.env*` files (any length for secret-named variables). Internal ids are letters only, so a numeric PIN never appears inside one by chance.
+6. **No secrets.** Command output is never stored: a failure is kept as a fixed label ("command not found", "no tests ran", ...). Commands are kept with `VAR=value` values removed, and a session's prompts and commands are dropped when it ends. One scrubber still runs on every string the plugin writes: known key formats, any `NAME=value` or `--flag value` whose name says secret (password, PIN, OTP, token, key, cookie, DSN, …), password flags of programs that take one (`mysql -p…`, `docker login -p`, `sshpass -p`, `curl -u user:pass`), passwords in URLs, auth and cookie headers, "the staging password is …"/"the 2FA code is …" in prose, card numbers, SSNs, IBANs, JWTs, private keys, long random strings, and literal values from the project's `.env*`/`.envrc` files up to 7 folders deep (`export`, quotes and comments understood; any length for secret-named variables). It scrubs what the plugin writes, never the person's own lines in `CLAUDE.md`. Internal ids are letters only, so a numeric PIN never appears inside one by chance.
 
 ## Learning from failures
 
@@ -54,7 +54,9 @@ A failed command followed by a **different** command that succeeds creates a **c
 It is promoted only if both ran in the same folder, in the right order, in the same session, and look like the same operation
 (same verb: test, build, install, lint, run, migrate, ...). Network and timeout failures are ignored, and so are failing tests.
 Each finished command gets one verdict, used both for what is recorded and for what Claude is told: a test command that ran zero
-tests is a failure, never the fix; a pipe that hid a failure is a failure of the command before the pipe.
+tests is a failure, never the fix (pytest, jest, vitest, mocha, go, cargo, rspec, phpunit, maven, node --test, dotnet, mix, swift and
+deno wording; one Go package with no test files among packages that ran tests is not zero); a pipe that hid a failure is a failure
+of the command before the pipe. The folder of a command is where it really ran: `cd api && npm test` from the root ran in `api`.
 A promoted lesson blocks only when the failure shows the command itself was wrong (not found, unknown script, another tool required,
 needs a terminal, no tests ran, missing path), and it blocks the narrowest form of the failed command that does not match the working
 one (`pytest tests/legacy`, never `pytest`). Otherwise it is a reminder. A lesson learned in a folder applies in that folder.
@@ -64,12 +66,17 @@ If the failing command is written in an instruction file, that line must be corr
 
 End conditions the script can check: `merged:<branch>`, `tag:<pattern>`, `date:<YYYY-MM-DD>`, `exists:<path>`, `gone:<path>`, `contains:<file>:<text>`.
 Anything else is kept as text and the rule stays `unresolved` (still enforced if explicit).
+`merged:<branch>` means work from that branch reached the default branch after the rule was made: the branch tip is on the default
+branch, wasn't when the rule was made, and isn't a commit made on the default branch itself (a branch created later, or reset to
+main, has no work of its own). A merge commit naming exactly that branch also counts (`Merge branch 'build-fix'` doesn't end
+`merged:ui`). Fast-forward and squash merges leave no trace that tells them from ordinary commits, so such a rule waits for the person.
 At session start and before a matching action, conditions are checked and met ones end the rule, with the reason recorded.
 
 Instruction files are scanned for paths and commands in backticks. A path that no longer exists is looked up in git's rename history;
 a `npm run x` / `make x` whose script or target is gone is flagged. Plugin-owned rules are repaired automatically when the rename is unambiguous;
 hand-written lines are reported to Claude, and the stop gate checks once that they were corrected: the outdated line must be gone
-**and** the file must now say the replacement (the new path, or the command that works). Deleting the line is not a repair.
+**and** a line written since then must say the replacement (the new path, or the command that works); a line that was already in the
+file doesn't count. Deleting the line is not a repair.
 
 ## Enforcement
 

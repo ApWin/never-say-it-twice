@@ -86,7 +86,7 @@ def atomic_write(path: str, text: str) -> None:
     os.makedirs(d, exist_ok=True)
     fd, tmp = tempfile.mkstemp(prefix=".nsit-", dir=d)
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        with os.fdopen(fd, "w", encoding="utf-8", errors="replace") as fh:  # a lone surrogate can't crash a hook
             fh.write(text)
             fh.flush()
             os.fsync(fh.fileno())
