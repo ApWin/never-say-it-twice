@@ -72,11 +72,16 @@ class Repo:
         self.n += 1
         return self.hook("prompt", {"prompt": text, "prompt_id": pid or "prompt-0a1b2c3d-%04d-4e5f-8a9b-0c1d2e3f4a5b" % self.n})
 
-    def bash(self, command, tool_id=None):
+    def bash(self, command, tool_id=None, cwd=None, session=None):
         """PreToolUse for a Bash call. Returns (denied, reason_or_context)."""
         self.n += 1
-        out = self.hook("pre-tool", {"tool_name": "Bash", "tool_input": {"command": command},
-                                     "tool_use_id": tool_id or "toolu_01Puj9EhGemQQ9WwKUNbp%04dZZ" % self.n})
+        payload = {"tool_name": "Bash", "tool_input": {"command": command},
+                   "tool_use_id": tool_id or "toolu_01Puj9EhGemQQ9WwKUNbp%04dZZ" % self.n}
+        if cwd:
+            payload["cwd"] = os.path.join(self.root, cwd)
+        if session:
+            payload["session_id"] = session
+        out = self.hook("pre-tool", payload)
         hso = out.get("hookSpecificOutput") or {}
         return hso.get("permissionDecision") == "deny", hso.get("permissionDecisionReason") or hso.get("additionalContext") or ""
 
@@ -87,14 +92,27 @@ class Repo:
         hso = out.get("hookSpecificOutput") or {}
         return hso.get("permissionDecision") == "deny", hso.get("permissionDecisionReason") or ""
 
-    def ran(self, command, ok=True, error="", tool_id=None):
+    def ran(self, command, ok=True, error="", tool_id=None, cwd=None):
         self.n += 1
         tid = tool_id or "t%d" % self.n
+        extra = {"cwd": os.path.join(self.root, cwd)} if cwd else {}
         if ok:
-            return self.hook("post-tool", {"tool_name": "Bash", "tool_input": {"command": command}, "tool_use_id": tid,
-                                           "tool_response": {"stdout": error, "stderr": ""}})
-        return self.hook("post-failure", {"tool_name": "Bash", "tool_input": {"command": command}, "tool_use_id": tid,
-                                          "error": error})
+            return self.hook("post-tool", dict(extra, tool_name="Bash", tool_input={"command": command},
+                                               tool_use_id=tid, tool_response={"stdout": error, "stderr": ""}))
+        return self.hook("post-failure", dict(extra, tool_name="Bash", tool_input={"command": command},
+                                              tool_use_id=tid, error=error))
+
+    def plugin_files_text(self):
+        """Everything the plugin may have written: all files except the project's own .env and .git."""
+        blob = ""
+        for dirpath, dirs, files in os.walk(self.root):
+            dirs[:] = [d for d in dirs if d != ".git"]
+            for f in files:
+                if f == ".env":
+                    continue
+                with open(os.path.join(dirpath, f), errors="ignore") as fh:
+                    blob += "\n" + fh.read()
+        return blob
 
     def nsit(self, *args, check=True):
         out = subprocess.run([NSIT, *args], capture_output=True, text=True, cwd=self.root, env=self.env())
@@ -151,6 +169,22 @@ class RememberTest(Base):
         decisions = self.r.read(".claude/nsit/DECISIONS.md")
         self.assertIn('"keep money as integer cents in billing"', decisions)
 
+    def test_a_reworded_quote_is_not_the_persons_words(self):
+        self.r.prompt("keep money as integer cents in billing, never dollars")
+        out = self.r.nsit("add", "Keep money as integer dollars", "--quote",
+                          "keep money as integer dollars in billing, never cents")
+        self.assertIn("inferred", out)
+        self.assertEqual(self.r.rule("r-0001")["evidence"], "inferred")
+        self.r.nsit("add", "Keep money as integer cents", "--quote", "Keep money as integer cents in billing")
+        self.assertEqual(self.r.rule("r-0002")["evidence"], "explicit")
+
+    def test_speaker_is_not_guessed_from_git(self):
+        self.r.prompt("we use pnpm here")
+        self.r.nsit("add", "Use pnpm", "--quote", "we use pnpm here")
+        self.assertEqual(self.r.rule("r-0001")["who"], "speaker not stated")
+        self.assertNotIn("Test Dev", self.r.read("CLAUDE.md"))
+        self.assertIn("speaker not stated", self.r.read("CLAUDE.md"))
+
     def test_unrecorded_decision_blocks_stop_once(self):
         self.r.prompt("from now on never commit directly to main")
         first = self.r.stop()
@@ -206,6 +240,21 @@ class ExpiryTest(Base):
         self.assertEqual(self.r.rule("r-0001")["status"], "unresolved")
         self.assertTrue(self.r.edit("app/checkout/page.tsx")[0], "uncertain must not mean gone")
 
+    def test_extending_a_freeze_replaces_its_end(self):
+        self.r.prompt("freeze the billing folder until we tag v2")
+        self.r.nsit("add", "Freeze billing", "--quote", "freeze the billing folder until we tag v2",
+                    "--until", "tag:v2", "--block-path", "app/billing/**")
+        self.r.prompt("extend the billing freeze until v3")
+        out = self.r.nsit("add", "Freeze billing", "--quote", "extend the billing freeze until v3",
+                          "--until", "tag:v3", "--block-path", "app/billing/**")
+        self.assertIn("Replaced r-0001", out)
+        sh(self.r.root, "git", "tag", "v2")
+        self.r.hook("session-start", {"source": "startup"})
+        self.assertTrue(self.r.edit("app/billing/x.ts")[0], "tagging v2 must not lift a freeze that now runs to v3")
+        sh(self.r.root, "git", "tag", "v3")
+        self.r.hook("session-start", {"source": "startup"})
+        self.assertFalse(self.r.edit("app/billing/x.ts")[0])
+
     def test_tag_condition(self):
         self.r.prompt("keep the v1 API until we tag v2")
         self.r.nsit("add", "Keep the v1 API endpoints", "--quote", "keep the v1 API until we tag v2", "--until", "tag:v2*")
@@ -255,6 +304,27 @@ class ScopeTest(Base):
         self.assertIn("alongside r-0001", out)
         self.assertEqual(self.r.rule("r-0001")["status"], "active")
         self.assertIn("Use pnpm", self.r.read("CLAUDE.md"))
+
+    def test_written_rule_in_a_folder_applies_only_there(self):
+        self.r.write("mobile/CLAUDE.md", "# Mobile\n\n- Never run `npm install` here; use `yarn`.\n")
+        self.r.write("api/x.txt", "x\n")
+        self.r.commit("folders")
+        self.r.hook("session-start", {"source": "startup"})
+        for cmd, cwd in (("cd api && npm install", None), ("npm install", "api"), ("npm install", None)):
+            denied, ctx = self.r.bash(cmd, cwd=cwd)
+            self.assertFalse(denied, cmd)
+            self.assertNotIn("written rule", ctx, "%s in %s got the mobile rule" % (cmd, cwd or "the root"))
+        denied, ctx = self.r.bash("cd mobile && npm install")
+        self.assertIn("violation 1", ctx)
+        self.assertTrue(self.r.bash("npm install", cwd="mobile")[0], "second time in mobile/: blocked")
+        self.assertFalse(self.r.bash("npm install", cwd="api")[0], "still free in api/")
+
+    def test_explicit_block_for_a_folder_stays_in_it(self):
+        self.r.prompt("in examples we never use pnpm")
+        self.r.nsit("add", "Use npm in examples", "--quote", "in examples we never use pnpm",
+                    "--paths", "examples/**", "--block-cmd", "pnpm install")
+        self.assertTrue(self.r.bash("cd examples && pnpm install")[0])
+        self.assertFalse(self.r.bash("pnpm install")[0])
 
     def test_moment_rule_pauses_once_before_its_command(self):
         self.r.prompt("always run the e2e suite before you push")
@@ -336,6 +406,42 @@ class LearnTest(Base):
     def test_zero_tests_is_not_a_pass(self):
         out = self.r.ran("pytest services/api/tests", ok=True, error="collected 0 items\n\nno tests ran in 0.01s")
         self.assertIn("zero tests", json.dumps(out))
+        rt = self.r.runtime()
+        self.assertEqual(rt["successes"], [], "a run with no tests is not a success")
+        self.assertEqual(rt["failures"][-1]["kind"], "no-tests")
+
+    def test_no_tests_found_cannot_be_the_fix(self):
+        self.r.ran("npm test", ok=False, error="Exit code 1\nnpm error Missing script: test")
+        self.r.ran("pnpm test", ok=True, error="No tests found, exiting with code 0")
+        rt = self.r.runtime()
+        self.assertEqual(rt["successes"], [])
+        self.assertNotIn("nsit learn", json.dumps(self.r.stop()))
+        self.assertFalse(any(x["enforcement"] == "block" for x in self.r.ledger().get("rules", [])) if
+                         self.r.exists(".claude/nsit/ledger.json") else False)
+
+    def test_ten_passing_is_not_zero(self):
+        self.assertNotIn("zero tests", json.dumps(self.r.ran("npx mocha", ok=True, error="  10 passing (20ms)")))
+        self.assertEqual(len(self.r.runtime()["successes"]), 1)
+
+    def test_unclear_failure_teaches_a_reminder_not_a_block(self):
+        self.r.ran("npm test", ok=False, error="Exit code 1")
+        self.r.ran("pnpm test", ok=True, error="5 passed")
+        rt = self.r.runtime()
+        self.r.nsit("learn", "--failed", rt["failures"][-1]["id"], "--worked", rt["successes"][-1]["id"],
+                    "--lesson", "Use pnpm test")
+        self.assertFalse(self.r.bash("npm test")[0])
+
+    def test_lesson_learned_in_a_folder_applies_there(self):
+        self.r.write("web/package.json", "{}\n")
+        self.r.ran("npm test", ok=False, error="Exit code 1\nThis project is configured to use yarn", cwd="web")
+        self.r.ran("yarn test", ok=True, error="Tests: 4 passed, 4 total", cwd="web")
+        rt = self.r.runtime()
+        out = self.r.nsit("learn", "--failed", rt["failures"][-1]["id"], "--worked", rt["successes"][-1]["id"],
+                          "--lesson", "Run the web tests with yarn test")
+        self.assertIn("in `web/`", out)
+        self.assertTrue(self.r.bash("cd web && npm test")[0])
+        self.assertTrue(self.r.bash("npm test", cwd="web")[0])
+        self.assertFalse(self.r.bash("npm test")[0], "the root is not web/")
 
 
 # ---------- 5. Keep the instructions clean ----------
@@ -378,6 +484,22 @@ class CleanTest(Base):
         out = self.r.nsit("add", "Use npm", "--key", "pm", "--inferred")
         self.assertIn("unresolved", out)
         self.assertEqual(self.r.rule("r-0001")["status"], "active")
+        md = self.r.read("CLAUDE.md")
+        self.assertIn("Use pnpm", md)
+        self.assertNotIn("Use npm", md, "a conflicting rule waits for the person; it is not an instruction")
+        self.assertIn("Use npm", self.r.read(".claude/nsit/DECISIONS.md"))
+
+    def test_deleting_a_stale_line_is_not_a_repair(self):
+        self.r.write("tests/legacy/test_a.py", "def test_a():\n    pass\n")
+        self.r.write("CLAUDE.md", "# Project\n\n- Run `pytest tests/legacy`.\n- Keep PRs small.\n")
+        self.r.commit("tests")
+        sh(self.r.root, "git", "mv", "tests/legacy", "tests/current")
+        self.r.commit("move")
+        self.r.hook("session-start", {"source": "startup"})
+        self.assertEqual(self.r.stop().get("decision"), "block")
+        self.r.write("CLAUDE.md", "# Project\n\n- Keep PRs small.\n")  # deleted, not corrected
+        msg = self.r.stop(active=True).get("systemMessage", "")
+        self.assertIn("nothing says `tests/current`", msg)
 
 
 # ---------- 6. Stop a rule being broken again ----------
@@ -409,12 +531,75 @@ class BlockTest(Base):
         self.assertTrue(self.r.bash("git push origin main -f")[0])
         self.assertFalse(self.r.bash("git push origin main")[0])
 
+    def test_hand_written_nsit_named_file_is_the_persons(self):
+        self.r.write(".claude/rules/nsit-team.md", "# Team rules\n\n- Review every PR.\n")
+        self.r.commit("team rules")
+        self.r.hook("session-start", {"source": "startup"})
+        self.r.prompt("in web we use pnpm")
+        self.r.nsit("add", "Use pnpm in web", "--quote", "in web we use pnpm", "--paths", "web/**")
+        self.r.hook("session-start", {"source": "startup"})
+        self.assertEqual(self.r.read(".claude/rules/nsit-team.md"), "# Team rules\n\n- Review every PR.\n")
+        self.assertFalse(self.r.edit(".claude/rules/nsit-team.md")[0], "the person's file stays editable")
+        self.assertTrue(self.r.edit(".claude/rules/nsit-web.md")[0], "the generated one is protected")
+
     def test_claude_cannot_lift_a_block_itself(self):
         self.r.prompt("never force-push")
         self.r.nsit("add", "Never force-push", "--quote", "never force-push", "--block-cmd", "git push --force")
         out = self.r.nsit("retire", "r-0002", "--reason", "need it", check=False)
         self.assertIn("Refused", out)
         self.assertTrue(self.r.edit(".claude/nsit/ledger.json")[0])
+
+
+class ReleaseScenarioTest(Base):
+    """The promise at the centre of the plugin, end to end: an instruction goes stale, the wrong command fails,
+    the right one runs real tests, the lesson is kept narrowly, the line is corrected in place, and the next
+    session gets it right. Then the same story where the "fix" ran zero tests: nothing may be learned from it."""
+    files = {"README.md": "# demo\n", "tests/legacy/test_a.py": "def test_a():\n    pass\n",
+             "CLAUDE.md": "# Project\n\n- Run the tests with `pytest tests/legacy`.\n- Keep PRs small.\n"}
+
+    def setUp(self):
+        super().setUp()
+        sh(self.r.root, "git", "mv", "tests/legacy", "tests/current")
+        self.r.commit("move the tests")
+        self.ctx = json.dumps(self.r.hook("session-start", {"source": "startup"}))
+
+    def test_old_path_fails_new_path_runs_three_tests(self):
+        self.assertIn("moved to `tests/current`", self.ctx)
+        self.r.ran("pytest tests/legacy", ok=False, error="Exit code 4\nERROR: file or directory not found: tests/legacy")
+        self.r.ran("pytest tests/current", ok=True, error="3 passed in 0.02s")
+        stop = self.r.stop()
+        self.assertEqual(stop.get("decision"), "block")
+        rt = self.r.runtime()
+        out = self.r.nsit("learn", "--failed", rt["failures"][-1]["id"], "--worked", rt["successes"][-1]["id"],
+                          "--lesson", "Run the tests with pytest tests/current", "--why", "the tests moved")
+        self.assertIn("`pytest tests/legacy` is now blocked", out)
+        self.assertIn("file, folder, module or tool is missing", self.r.rule("r-0001")["source"]["ref"])
+        self.assertFalse(self.r.bash("pytest tests/current")[0], "the block must never stop the fix")
+        self.assertFalse(self.r.bash("pytest -q tests/current")[0])
+        # corrected in place, not appended and not deleted
+        self.r.write("CLAUDE.md", "# Project\n\n- Run the tests with `pytest tests/current`.\n- Keep PRs small.\n")
+        self.assertNotIn("left unresolved", json.dumps(self.r.stop(active=True)))
+        mine = self.r.read("CLAUDE.md").split("<!-- never-say-it-twice:begin")[0]
+        self.assertEqual(mine.count("pytest tests/current"), 1, "one corrected line, no second one added")
+        self.assertNotIn("tests/legacy", mine)
+        # a fresh session
+        fresh = "9a8b7c6d-1e2f-4a3b-8c4d-5e6f7a8b9c0d"
+        self.r.hook("session-start", {"source": "startup", "session_id": fresh})
+        self.assertFalse(self.r.bash("pytest tests/current", session=fresh)[0])
+        denied, reason = self.r.bash("pytest tests/legacy", session=fresh)
+        self.assertTrue(denied)
+        self.assertIn("pytest tests/current", reason)
+
+    def test_new_path_collecting_zero_tests_teaches_nothing(self):
+        self.r.ran("pytest tests/legacy", ok=False, error="Exit code 4\nERROR: file or directory not found: tests/legacy")
+        self.r.ran("pytest tests/current", ok=False, error="Exit code 5\ncollected 0 items\n\nno tests ran in 0.01s")
+        self.r.ran("pytest tests/current 2>&1 | tail -3", ok=True, error="collected 0 items\nno tests ran in 0.01s")
+        rt = self.r.runtime()
+        self.assertEqual(rt["successes"], [])
+        self.assertNotIn("nsit learn", json.dumps(self.r.stop()))
+        rules = self.r.ledger()["rules"] if self.r.exists(".claude/nsit/ledger.json") else []
+        self.assertFalse(any(x.get("enforcement") == "block" and x.get("evidence") == "observed" for x in rules))
+        self.assertFalse(self.r.bash("pytest tests/legacy")[0])
 
 
 # ---------- safety and robustness ----------
@@ -442,6 +627,31 @@ class SafetyTest(Base):
         blob += self.r.read("CLAUDE.md")
         for secret in (FAKE_PASS, FAKE_STRIPE, FAKE_GH):
             self.assertNotIn(secret, blob)
+
+    def test_short_pin_from_env_never_reaches_any_plugin_file(self):
+        self.r.write(".env", "STRIPE_KEY=%s\nDB_PASS=%s\nSERVICE_PIN=4821\nDUMMY_CODE=839201\n" % (FAKE_STRIPE, FAKE_PASS))
+        self.r.hook("session-start", {"source": "startup"})
+        self.r.prompt("the service pin is 4821 and the code is 839201; never paste them anywhere")
+        self.r.ran("./deploy.sh", ok=False, error="Exit code 1\nauth failed: PIN 4821 rejected (code 839201)")
+        self.r.ran("SERVICE_PIN=4821 ./deploy.sh --pin 4821", ok=True, error="deployed with 4821")
+        self.r.ran("npm test 2>&1 | tail", ok=True, error="using pin 4821\nmissing script: test\n ELIFECYCLE")
+        self.r.ran("pnpm test", ok=True, error="pin=4821\n3 passed")
+        rt = self.r.runtime()
+        self.r.nsit("learn", "--failed", rt["failures"][-1]["id"], "--worked", rt["successes"][-1]["id"],
+                    "--lesson", "Run tests with pnpm test, pin 4821", "--why", "code 839201")
+        self.r.nsit("add", "Never paste the service pin 4821", "--quote", "never paste them anywhere")
+        self.r.stop()
+        blob = self.r.plugin_files_text()
+        for secret in ("4821", "839201", FAKE_STRIPE, FAKE_PASS):
+            self.assertNotIn(secret, blob)
+
+    def test_a_sessions_prompts_and_commands_are_not_kept_after_it(self):
+        self.r.prompt("our internal hostname is billing-7.corp; we always use pnpm")
+        self.r.ran("pnpm install --registry http://billing-7.corp", ok=False, error="Exit code 1\nECONNREFUSED")
+        self.r.hook("session-end", {"reason": "exit"})
+        rt = self.r.runtime()
+        self.assertEqual((rt["prompts"], rt["failures"], rt["successes"]), ([], [], []))
+        self.assertNotIn("billing-7", self.r.plugin_files_text())
 
     def test_concurrent_writes_lose_nothing(self):
         self.r.prompt("rules: " + " ".join("rule%d" % i for i in range(8)))

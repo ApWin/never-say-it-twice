@@ -1,8 +1,10 @@
 """One scrubber for every string the plugin writes to disk.
 
 Nothing reaches the ledger, the runtime files or a generated instruction file without passing through
-scrub(). It removes known key formats, secret-looking assignments, passwords in URLs, bearer tokens,
-JWTs, private keys, long random strings, and any literal value found in the project's .env files.
+scrub(). It removes known key formats, secret-looking assignments (NAME=value, --flag value, "the pin is
+1234"), passwords in URLs, bearer tokens, JWTs, private keys, long random strings, and any literal value found
+in the project's .env files: every value of a secret-named variable (PIN, PASSWORD, TOKEN, KEY, ...), however
+short, and every other value of 6 characters or more.
 """
 from __future__ import annotations
 
@@ -31,7 +33,15 @@ _ASSIGN = re.compile(
     r"(\s*[:=]\s*)([\"']?)([^\s\"'&;,]{3,})\3"
 )
 # --password value, --token=value
-_FLAG = re.compile(r"(?i)(--?(?:password|passwd|pass|token|api-key|apikey|secret|key)[ =])([\"']?)([^\s\"']{3,})\2")
+_FLAG = re.compile(r"(?i)(--?(?:password|passwd|pass|passcode|pin|otp|token|api-key|apikey|secret|key)[ =])([\"']?)([^\s\"']{3,})\2")
+# NAME=value where one part of the name is PIN, OTP, ... (SERVICE_PIN=4821, db.passcode: 1234)
+_SHORT_SECRET_ASSIGN = re.compile(
+    r"(?i)\b((?:[A-Z0-9]+[_.-])*(?:pin|pincode|passcode|otp|cvv|cvc|ssn)(?:[_.-][A-Z0-9]+)*)(\s*[:=]\s*)([\"']?)([^\s\"'&;,]{3,})\3")
+# prose: "the password is hunter22", "pin: 4821", "otp 993311"
+_PROSE = re.compile(
+    r"(?i)\b(password|passwd|passphrase|passcode|pin(?:\s*code)?|otp|one[- ]time (?:code|password)|security code|"
+    r"verification code|secret|token|api[ _-]?key|access[ _-]?key|private[ _-]?key|cvv|cvc)"
+    r"((?:\s+(?:is|was|=|:))+\s+|\s*[:=#]\s*|\s+)([\"']?)([^\s\"',;]{3,})\3")
 _URL_CRED = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://)([^/\s:@]+):([^/\s@]+)@")
 _BEARER = re.compile(r"(?i)\b(bearer|basic|token)\s+[A-Za-z0-9._~+/=-]{12,}")
 _AUTH_HEADER = re.compile(r"(?i)(authorization|x-api-key|api-key|x-auth-token)(\s*[:=]\s*)([\"']?)[^\s\"']+(?:\s+[^\s\"']+)?\3")
@@ -73,8 +83,32 @@ def _redact_long(m) -> str:
     return REDACTED if _looks_random(tok) else tok
 
 
+_SECRET_NAME = re.compile(r"(?i)(secret|token|passw|passwd|pwd|pass\b|passcode|pin|otp|key|auth|cred|private|salt|"
+                          r"cookie|session|signature|cert|dsn|conn|webhook|account|iban|card|cvv|cvc|ssn|license)")
+
+
+def _prose_value(m) -> str:
+    val = m.group(4)
+    word = m.group(1).lower()
+    short_kind = word.startswith(("pin", "otp", "cvv", "cvc", "passcode", "security", "verification", "one"))
+    if short_kind and re.search(r"\d", val):
+        return m.group(1) + m.group(2) + m.group(3) + REDACTED + m.group(3)
+    if not m.group(2).strip() and not re.search(r"\d", val):
+        return m.group(0)  # "secret management", "api key rotation": ordinary words
+    if re.search(r"\d", val) or len(val) >= 8:
+        # "the password is hunter22" / "token abcdefgh..."; plain words like "required" are left alone
+        if val.lower() in ("required", "missing", "invalid", "expired", "incorrect", "optional", "needed",
+                           "rejected", "wrong", "correct", "provided", "configured", "unchanged", "redacted"):
+            return m.group(0)
+        if val.startswith("[") or val.startswith("<") or val.startswith("$"):
+            return m.group(0)
+        return m.group(1) + m.group(2) + m.group(3) + REDACTED + m.group(3)
+    return m.group(0)
+
+
 def env_values(root: str | None) -> list:
-    """Literal values from the project's .env files (never .env.example and friends)."""
+    """Literal values from the project's .env files (never .env.example and friends), longest first.
+    A secret-named variable (SERVICE_PIN, DB_PASSWORD, API_TOKEN, ...) gives its value however short it is."""
     if not root:
         return []
     if root in _env_cache:
@@ -97,11 +131,17 @@ def env_values(root: str | None) -> list:
                         line = line.strip()
                         if not line or line.startswith("#") or "=" not in line:
                             continue
-                        val = line.split("=", 1)[1].strip().strip("'\"")
-                        if len(val) < 6 or val.lower() in _HARMLESS:
+                        name, val = line.split("=", 1)
+                        name = name.replace("export ", "").strip()
+                        val = val.strip().strip("'\"")
+                        if not val or val.lower() in _HARMLESS:
                             continue
-                        if re.fullmatch(r"\d{1,7}", val):
+                        if _SECRET_NAME.search(name):
+                            if len(val) >= 3:
+                                values.add(val)
                             continue
+                        if len(val) < 6 or re.fullmatch(r"\d{1,5}", val):
+                            continue  # ports, timeouts, short flags
                         values.add(val)
             except OSError:
                 continue
@@ -115,7 +155,12 @@ def scrub(text, root: str | None = None):
         return text
     s = text
     for val in env_values(root):
-        if val in s:
+        if val not in s:
+            continue
+        if len(val) < 8 and re.fullmatch(r"[A-Za-z0-9]+", val):
+            # short values: whole tokens only, so a PIN of 4821 doesn't eat part of 148210 or a hash
+            s = re.sub(r"(?<![A-Za-z0-9])%s(?![A-Za-z0-9])" % re.escape(val), REDACTED, s)
+        else:
             s = s.replace(val, REDACTED)
     for pat in _KNOWN:
         s = pat.sub(REDACTED, s)
@@ -123,7 +168,9 @@ def scrub(text, root: str | None = None):
     s = _AUTH_HEADER.sub(lambda m: m.group(1) + m.group(2) + REDACTED, s)
     s = _BEARER.sub(lambda m: m.group(1) + " " + REDACTED, s)
     s = _ASSIGN.sub(lambda m: m.group(1) + m.group(2) + REDACTED, s)
+    s = _SHORT_SECRET_ASSIGN.sub(lambda m: m.group(1) + m.group(2) + REDACTED, s)
     s = _FLAG.sub(lambda m: m.group(1) + REDACTED, s)
+    s = _PROSE.sub(_prose_value, s)
     s = _LONG.sub(_redact_long, s)
     return s
 

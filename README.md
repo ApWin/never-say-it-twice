@@ -32,11 +32,11 @@ Every failure the challenge names is a missing field on a loose line of text. Th
 
 | Job | How |
 |---|---|
-| **Remember what was agreed, and why** | A `UserPromptSubmit` hook spots a decision in passing and asks Claude to record it with `nsit add`, quoting the person. The quote is checked against what the person actually typed; without it the rule is only "inferred" and can never block. A `Stop` hook won't let the turn end (once) until the decision is recorded or explicitly skipped. |
-| **Know when a rule stops applying** | Rules carry a checkable end: `merged:<branch>`, `tag:<pattern>`, `date:`, `exists:`/`gone:<path>`, `contains:<file>:<text>`. Checked at session start and again right before a matching action. A branch with no new commits isn't mistaken for merged. An end that can't be checked keeps the rule in force, marked *unresolved*. At session start every path and command in backticks in the instruction files is checked (paths that git shows once existed; `npm run x`/`pnpm x`/`make x` against package.json and the Makefile); a moved path comes with its new location from git's rename history. |
-| **Apply a rule only where it belongs** | Folder rules go to `.claude/rules/nsit-*.md` with `paths:` front matter, so Claude Code loads them only when Claude touches matching files. Command rules ("before `git push`…") pause that command once with the rule. Task rules ("in a release…") arrive only with a prompt about that task. Only truly project-wide rules go in `CLAUDE.md`. |
-| **Learn from what went wrong** | Failed and successful commands are recorded. A failure followed by a *different* command that works, in the same folder and session, for the same kind of job (test, build, install…), triggers a `Stop` reminder to keep the lesson with `nsit learn`. It is promoted only on that evidence; network blips and plain failing tests stay candidates. A promoted lesson blocks the exact failing form next time and names what works. If the failing command is written in an instruction file, Claude is made to correct that line. |
-| **Keep the instructions clean** | Every rule has a key. Same key and same scope replaces the old rule; restating is a no-op; a different scope (one package, one folder) lives alongside. A hand-written line that now contradicts a rule can be replaced in place (`--replaces-line CLAUDE.md:12`). Ended and replaced rules leave the loaded files; their history stays in `DECISIONS.md`. A test command that ran zero tests is called out, not taken as a pass. |
+| **Remember what was agreed, and why** | A `UserPromptSubmit` hook spots a decision in passing and asks Claude to record it with `nsit add`, quoting the person. The quote must be an unbroken part of what the person typed this session (a reworded or reordered quote fails); without it the rule is only "inferred" and can never block. The speaker is recorded only when named, otherwise "speaker not stated", never guessed from git. A `Stop` hook won't let the turn end (once) until the decision is recorded or explicitly skipped. |
+| **Know when a rule stops applying** | Rules carry a checkable end: `merged:<branch>`, `tag:<pattern>`, `date:`, `exists:`/`gone:<path>`, `contains:<file>:<text>`. Checked at session start and again right before a matching action. A branch with no new commits isn't mistaken for merged. An end that can't be checked keeps the rule in force, marked *unresolved*. Extending a rule's end (`tag:v2` to `tag:v3`) replaces it; it is not a restatement. At session start every path and command in backticks in the instruction files is checked (paths that git shows once existed; `npm run x`/`pnpm x`/`make x` against package.json and the Makefile); a moved path comes with its new location from git's rename history. |
+| **Apply a rule only where it belongs** | Folder rules go to `.claude/rules/nsit-*.md` with `paths:` front matter, so Claude Code loads them only when Claude touches matching files. Command rules ("before `git push`…") pause that command once with the rule. Task rules ("in a release…") arrive only with a prompt about that task. Only truly project-wide rules go in `CLAUDE.md`. A prohibition written in `mobile/CLAUDE.md`, a rule given `--paths`, or a lesson learned in `web/` is enforced only for commands that run there (following `cd`). |
+| **Learn from what went wrong** | Failed and successful commands are recorded. A failure followed by a *different* command that works, in the same folder and session, for the same kind of job (test, build, install…), triggers a `Stop` reminder to keep the lesson with `nsit learn`. It is promoted only on that evidence; network blips and plain failing tests stay candidates, and a run that collected zero tests is a failure, never the fix. A lesson blocks only when the failure shows the command was wrong, and only the narrowest form that doesn't also match what worked (`pytest tests/legacy`, never `pytest`); otherwise it's a reminder. If the failing command is written in an instruction file, Claude is made to correct that line. |
+| **Keep the instructions clean** | Every rule has a key. Same key and same scope replaces the old rule; restating is a no-op; a different scope (one package, one folder) lives alongside. A hand-written line that now contradicts a rule can be replaced in place (`--replaces-line CLAUDE.md:12`). Ended and replaced rules leave the loaded files; their history stays in `DECISIONS.md`. A rule that conflicts with a stronger one waits in `DECISIONS.md` for the person; it never sits in `CLAUDE.md` next to the rule it contradicts. A stale line counts as repaired only when the file says the replacement; deleting it isn't enough. |
 | **Stop a rule being broken again** | The person's explicit "never"/"leave … alone" with a precise command or path is blocked at once by a `PreToolUse` hook, with who, when, why and the quote in the reason. Prohibitions already written in `CLAUDE.md` ("Never run `npm install`", "use `pnpm`, not `npm`") are watched: the first violation is counted and pointed out, the second is blocked. Matching is by command words and resolved paths, not substrings (`echo "npm install"` is not a violation). |
 
 ## What it writes, and where
@@ -48,11 +48,12 @@ All in the project, so a fresh checkout has it and the team shares it.
 | `.claude/nsit/ledger.json` | Source of truth: every rule with its evidence, status, scope, end, enforcement and history | No |
 | `.claude/nsit/DECISIONS.md` | The same, readable: who agreed what, when, why, where it applies, what ended or replaced it | No |
 | `CLAUDE.md`, between `never-say-it-twice:begin`/`end` markers | Active project-wide rules, one line each with why, who, when and end | Yes, every session |
-| `.claude/rules/nsit-*.md` | Active rules for specific paths, with `paths:` front matter | Only when Claude works on matching files |
+| `.claude/rules/nsit-*.md` (with the plugin's marker line) | Active rules for specific paths, with `paths:` front matter | Only when Claude works on matching files |
 | A hand-written line you asked to replace | The new rule, tagged `[nsit:r-0007]`, in place of the old line | Yes, where it was |
-| `.claude/nsit/runtime/` (git-ignored) | Recent prompts, failed and successful commands, processed event ids (for pairing and de-duplication) | No |
+| `.claude/nsit/runtime/` (git-ignored) | The current session's prompts (to check quotes) and commands (to pair a failure with its fix), failures as a fixed category label, never their output; processed event ids. Dropped when the session ends | No |
 
-Everything else in your instruction files is yours: the plugin never rewrites it. Claude may correct a stale line you wrote, because a
+Everything else in your instruction files is yours: the plugin never rewrites it. A file counts as generated only if it carries the
+plugin's marker line, so your own `.claude/rules/nsit-team.md` is never rewritten or deleted. Claude may correct a stale line you wrote, because a
 hook asked it to; you see that as a normal edit.
 
 A line looks like this:
@@ -73,10 +74,14 @@ A line looks like this:
 
 ## Secrets
 
-Nothing is written without passing one scrubber: known key formats (Anthropic, OpenAI, GitHub, npm, AWS, Slack, Google, Stripe), JWTs,
-private keys, `NAME=value` and `--password value` where the name says secret, passwords in URLs, bearer and auth headers,
-long random strings, and **any literal value found in the project's `.env` files**. Error output is cut to 400 characters before scrubbing,
-and absolute project paths are replaced with `<project>`. Session, tool and prompt ids are stored as short fingerprints.
+The plugin keeps as little as it can: **command output is never stored** (a failure is kept as a fixed label such as "command not
+found" or "no tests ran"), commands are kept with `VAR=value` values removed, and a session's prompts and commands are dropped when
+the session ends. What is written still passes one scrubber: known key formats (Anthropic, OpenAI, GitHub, npm, AWS, Slack, Google,
+Stripe), JWTs, private keys, `NAME=value` and `--flag value` where the name says secret (PIN, OTP and passcode included), "the pin is
+4821" in prose, passwords in URLs, bearer and auth headers, long random strings, and **literal values from the project's `.env` files**:
+any length for a secret-named variable (`SERVICE_PIN=4821`), 6 characters or more otherwise. Session, tool and prompt ids are stored
+as short letter-only fingerprints, so a numeric PIN can't appear inside one by chance. A test writes a 4-digit PIN and other dummy
+secrets through prompts, failures, piped output, `VAR=value` commands, lessons and rules, then reads every file the plugin wrote.
 
 ## The `nsit` command
 
@@ -102,14 +107,15 @@ single quotes. Anything else goes through your normal permission settings. `nsit
 | `SessionStart` | Ends rules whose condition is met, adopts prohibitions written in instruction files, corrects moved paths in kept rules, finds stale lines, regenerates files, and tells Claude in a few lines what changed and how to record rules |
 | `UserPromptSubmit` | Records the prompt (for quote checks), flags a possible decision, a correction ("again", "I told you") or an ending ("shipped", "no longer applies"), and brings in task rules |
 | `PreToolUse` (Bash, Edit, Write, MultiEdit, NotebookEdit) | Checks the rules the action depends on: ends them if their condition is now met, blocks, counts violations, pauses before moment rules, protects the plugin's own files |
-| `PostToolUse` / `PostToolUseFailure` (Bash) | Records successes and failures for lessons. A piped command whose output shows it failed (`pnpm test 2>&1 \| tail` printing `ELIFECYCLE`) counts as a failure of the command before the pipe. Flags test runs that ran zero tests |
-| `Stop` | Once per item: an unrecorded decision, an unlearned fix, a stale line still in place. Then verifies and reports what's left |
+| `PostToolUse` / `PostToolUseFailure` (Bash) | Gives each finished command one verdict, used for both the record and the message: success, or a failure with its category. A piped command whose output shows it failed (`pnpm test 2>&1 \| tail` printing `ELIFECYCLE`) is a failure of the command before the pipe; a test run that ran zero tests is a failure |
+| `Stop` | Once per item: an unrecorded decision, an unlearned fix, a stale line still in place. Then verifies (a repaired line must now say the replacement) and reports what's left |
+| `SessionEnd` | Drops the session's prompts and commands from the runtime folder |
 
 All hooks fail open: an internal error is logged (scrubbed) to `.claude/nsit/runtime/errors.log` and Claude carries on.
 
 ## Tested
 
-- `python3 -m unittest discover -s tests -v`: 29 acceptance tests that drive the hooks with the JSON Claude Code sends,
+- `python3 -m unittest discover -s tests -v`: 44 acceptance tests that drive the hooks with the JSON Claude Code sends,
   including: one decision in passing kept with who/when/why; a freeze that ends when its branch merges (and not before);
   an uncheckable end that keeps the restriction; a moved folder and a missing script flagged with the repair forced once;
   path, command and task scoping; a wrong command learned and blocked with the alternative; an unrelated success, a failing test run
@@ -117,6 +123,12 @@ All hooks fail open: an internal error is logged (scrubbed) to `.claude/nsit/run
   in-place replacement of a hand-written line; a written prohibition escalating to a block on the second violation;
   the same event counted once; explicit prohibitions blocked at once; Claude unable to lift a block itself;
   no secret kept anywhere; eight concurrent writes with none lost; an interrupted write repaired; the person's own text untouched.
+  After an outside review, also: a reworded quote refused; no speaker guessed; an extended freeze replacing the old end; a folder's
+  written rule kept out of its sibling; a "no tests found" run never used as the fix and "10 passing" not called zero; a learned
+  block that never blocks the working command; a deleted stale line not counted as repaired; a conflicting rule kept out of
+  `CLAUDE.md`; a hand-written `nsit-team.md` left alone; a short `.env` PIN absent from every file the plugin wrote; and the
+  release scenario end to end (old test path fails, new path runs 3 tests, lesson kept narrowly, line corrected in place, next
+  session runs the new command) plus its zero-tests twin, where nothing may be learned.
 - Real Claude Code sessions (`claude -p` with only this plugin loaded, as in `try-plugin`) on small demo projects, including the
   five-session story in `demo/SCRIPT.md`:
   a decision in passing was kept with who/why/end and blocks; the next session followed it and refused the frozen file, citing

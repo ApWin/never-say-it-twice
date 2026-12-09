@@ -97,6 +97,57 @@ def before_pipe(cmd: str) -> str:
     return " ".join(shlex.quote(t) if " " in t else t for t in (cmds[-1] if cmds else []))
 
 
+def command_in_line(pattern: str, line: str) -> bool:
+    """Does a line of an instruction file name this command in one of its `code spans`?"""
+    return any(command_matches(pattern, span) for span in re.findall(r"`([^`\n]+)`", line or ""))
+
+
+def run_dirs(pattern: str, cmd: str, cwd_rel: str | None) -> list:
+    """The folders (relative to the project) in which the simple commands matching the pattern run, following
+    `cd` along the way: `cd api && npm install` from the root runs npm install in `api`. None = can't tell."""
+    out, here = [], cwd_rel
+    for toks in simple_commands(cmd):
+        verb = os.path.basename(toks[0])
+        if verb in ("cd", "pushd"):
+            arg = toks[1] if len(toks) > 1 else ""
+            if not arg or arg.startswith(("-", "~", "$")) or os.path.isabs(arg) or here is None:
+                here = None
+            else:
+                here = os.path.normpath(os.path.join(here or ".", arg)).replace(os.sep, "/")
+                if here.startswith(".."):
+                    here = None
+            continue
+        if command_matches(pattern, " ".join(shlex.quote(t) for t in toks)):
+            out.append(here)
+    return out
+
+
+def inside(folder: str | None, dirs: list) -> bool:
+    """Is a folder (relative to the project, "." for the root) inside one of dirs? An empty dirs = everywhere."""
+    if not dirs:
+        return True
+    if folder is None:
+        return False
+    folder = "" if folder in (".", "") else folder.strip("/")
+    return any(not d or folder == d or folder.startswith(d + "/") for d in dirs)
+
+
+def static_dirs(globs: list) -> list:
+    """The fixed folders a set of path globs lives in: `apps/mobile/**` -> `apps/mobile`; `**/*.py` -> `` (anywhere)."""
+    out = []
+    for g in globs or []:
+        g = g.strip().lstrip("./").lstrip("/")
+        parts = []
+        for seg in g.split("/"):
+            if any(c in seg for c in "*?[{"):
+                break
+            parts.append(seg)
+        if parts and "." in parts[-1] and len(parts) == len(g.split("/")):
+            parts = parts[:-1]  # a single file: its folder
+        out.append("/".join(parts))
+    return [] if any(d == "" for d in out) else sorted(set(out))
+
+
 def head_of(cmd: str, max_words: int = 3) -> str:
     """The identifying words of the first simple command: `npm test -- --watch` -> `npm test`."""
     cmds = simple_commands(cmd)

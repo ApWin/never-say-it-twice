@@ -11,7 +11,6 @@ any mismatch. Files are only written when their content changes.
 """
 from __future__ import annotations
 
-import hashlib
 import os
 import re
 
@@ -25,6 +24,7 @@ def _root_of(path: str) -> str:
     return project_root(os.path.dirname(path))
 
 RULES_PREFIX = "nsit-"
+SPEAKER_NOT_STATED = "speaker not stated"
 
 
 def _date(r: dict) -> str:
@@ -34,7 +34,9 @@ def _date(r: dict) -> str:
 def source_phrase(r: dict) -> str:
     ev = r.get("evidence")
     if ev == "explicit":
-        return "%s in chat, %s" % (r.get("who") or "the person", _date(r))
+        if (r.get("who") or SPEAKER_NOT_STATED) == SPEAKER_NOT_STATED:
+            return "said in chat, speaker not stated, %s" % _date(r)
+        return "%s in chat, %s" % (r.get("who"), _date(r))
     if ev == "observed":
         return "learned from a failed command, %s" % _date(r)
     if ev == "doc":
@@ -72,7 +74,10 @@ def rule_line(r: dict) -> str:
 
 
 def _rendered_here(r: dict) -> bool:
-    return r.get("status") in LIVE and r.get("evidence") != "doc" and not r.get("placement")
+    """A rule in conflict with a stronger one waits for the person: it is listed in DECISIONS.md, not given to
+    Claude as an instruction next to the rule it contradicts."""
+    return r.get("status") in LIVE and r.get("evidence") != "doc" and not r.get("placement") \
+        and not r.get("conflicts_with")
 
 
 def project_wide(led: dict) -> list:
@@ -100,7 +105,9 @@ def _slug(s: str) -> str:
 
 
 def _digest(lines: list) -> str:
-    return hashlib.sha1("\n".join(lines).encode("utf-8")).hexdigest()[:8]
+    from store import short_hash
+
+    return short_hash("\n".join(lines), n=8)
 
 
 def _write_if_changed(path: str, text: str) -> bool:
@@ -160,8 +167,12 @@ def _render_rule_files(root: str, led: dict) -> None:
     wanted = {}
     for globs, rules in sorted(path_groups(led).items()):
         name = RULES_PREFIX + _slug(globs[0]) + ".md"
-        if name in wanted:
+        if name in wanted or _taken_by_person(root, name):
             name = RULES_PREFIX + _slug(globs[0]) + "-" + rules[0]["id"] + ".md"
+        n = 2
+        while name in wanted or _taken_by_person(root, name):
+            name = RULES_PREFIX + _slug(globs[0]) + "-%s-%d.md" % (rules[0]["id"], n)
+            n += 1
         lines = [rule_line(r) for r in rules]
         body = ["---", "paths:"] + ['  - "%s"' % g for g in globs] + ["---"]
         body += [
@@ -180,6 +191,11 @@ def _render_rule_files(root: str, led: dict) -> None:
             rel = os.path.join(".claude", "rules", name)
             if name.startswith(RULES_PREFIX) and name.endswith(".md") and name not in wanted and is_owned_file(root, rel):
                 os.remove(os.path.join(rdir, name))
+
+
+def _taken_by_person(root: str, name: str) -> bool:
+    rel = os.path.join(".claude", "rules", name)
+    return os.path.exists(os.path.join(root, rel)) and not is_owned_file(root, rel)
 
 
 def _render_in_place(root: str, led: dict) -> None:
@@ -242,7 +258,9 @@ def decisions_md(led: dict) -> str:
         else:
             out.append("- **Enforcement:** reminder")
         if r.get("status") == "unresolved":
-            out.append("- **Unresolved:** %s" % (r.get("unresolved_reason") or "needs checking"))
+            out.append("- **Unresolved:** %s%s" % (r.get("unresolved_reason") or "needs checking",
+                                                   " (not given to Claude as an instruction until the person decides)"
+                                                   if r.get("conflicts_with") else ""))
         if r.get("candidate_reason"):
             out.append("- **Why not promoted:** %s" % r["candidate_reason"])
         hist = []

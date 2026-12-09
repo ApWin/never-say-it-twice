@@ -30,6 +30,7 @@ def _ctx(event: str, lines: list) -> None:
 
 def session_start(root: str, inp: dict) -> None:
     with transaction(root) as (led, rt):
+        engine.forget_sessions(rt, keep=inp.get("session_id") or None)
         report = engine.maintain(root, led, rt)
         n = len([r for r in live_rules(led) if r.get("evidence") != "doc"])
     lines = [
@@ -49,6 +50,12 @@ def session_start(root: str, inp: dict) -> None:
         if any(x.startswith("Stale line") for x in report):
             lines.append("Correct the stale lines above in this session (fix the line rather than deleting it).")
     _ctx("SessionStart", lines)
+
+
+def session_end(root: str, inp: dict) -> None:
+    """The session's prompts and commands are not kept once it ends."""
+    with transaction(root, render_after=False) as (_led, rt):
+        engine.forget_sessions(rt, drop=inp.get("session_id") or "")
 
 
 def user_prompt(root: str, inp: dict) -> None:
@@ -90,27 +97,38 @@ def post_tool(root: str, inp: dict) -> None:
     cmd = (inp.get("tool_input") or {}).get("command") or ""
     if not cmd.strip() or cmd.strip().startswith("nsit"):
         return
-    ctx = []
     output = _response_text(inp.get("tool_response"))
-    masked = engine.masked_failure(cmd, output)
+    o = engine.outcome(cmd, output, exited_nonzero=False)
     with transaction(root, render_after=False) as (_led, rt):
         if seen_before(rt, "post:" + str(inp.get("tool_use_id"))):
             return
-        if masked:
-            # The pipe hid the exit status; the output shows the command failed. Count it as a failure.
-            error = "exit status hidden by a pipe; the output shows a failure:\n" + output.strip()[-360:]
-            error = error.replace(root, "<project>").replace(os.path.expanduser("~"), "~")
-            item = engine.record_failure(root, rt, inp.get("tool_use_id"), masked, error, inp.get("cwd") or root,
+        if o["result"] == "failed":
+            item = engine.record_failure(root, rt, inp.get("tool_use_id"), o, inp.get("cwd") or root,
                                          inp.get("session_id") or "")
-            ctx.append("never-say-it-twice: `%s` failed; the pipe only hid its exit status (noted as %s). Don't treat "
-                       "this as a pass." % (masked, item["id"]))
         else:
             engine.record_success(root, rt, inp.get("tool_use_id"), cmd, inp.get("cwd") or root,
                                   inp.get("session_id") or "")
-    warn = engine.no_tests_warning(cmd, output)
-    if warn and not masked:
-        ctx.append(warn)
-    _ctx("PostToolUse", ctx)
+    _ctx("PostToolUse", _outcome_notes(cmd, o, item if o["result"] == "failed" else None))
+
+
+def _outcome_notes(cmd: str, o: dict, item: dict | None) -> list:
+    """What Claude is told comes from the same verdict as what was recorded."""
+    notes = []
+    if item and o["kind"] == "no-tests":
+        notes.append("never-say-it-twice: `%s` ran zero tests, so it is not a pass (noted as failure %s). Check the "
+                     "test path or command (an instruction may point to a folder that moved)." % (o["cmd"], item["id"]))
+    elif item and o["masked"]:
+        notes.append("never-say-it-twice: `%s` failed (%s); the pipe only hid its exit status (noted as %s). Don't "
+                     "treat this as a pass." % (o["cmd"], o["signal"], item["id"]))
+    elif item and o["kind"] in engine.WRONG_COMMAND:
+        notes.append("never-say-it-twice noted failure %s (`%s`: %s). If another command works instead, the lesson "
+                     "will be kept so the next session doesn't repeat this." % (
+                         item["id"], engine.matching.head_of(o["cmd"]), o["signal"]))
+    elif not item and engine.is_test_command(cmd) and engine.re.search(r"\|\s*(tail|head)\b", cmd) \
+            and "pipefail" not in cmd:
+        notes.append("never-say-it-twice: the test output is piped through tail/head, which hides the exit status. "
+                     "Read the summary line before treating this as a pass.")
+    return notes
 
 
 def post_failure(root: str, inp: dict) -> None:
@@ -119,20 +137,13 @@ def post_failure(root: str, inp: dict) -> None:
     cmd = (inp.get("tool_input") or {}).get("command") or ""
     if not cmd.strip() or cmd.strip().startswith("nsit"):
         return
-    error = str(inp.get("error") or "")
+    o = engine.outcome(cmd, str(inp.get("error") or ""), exited_nonzero=True)
     with transaction(root, render_after=False) as (_led, rt):
         if seen_before(rt, "fail:" + str(inp.get("tool_use_id"))):
             return
-        item = engine.record_failure(root, rt, inp.get("tool_use_id"), cmd, error, inp.get("cwd") or root,
+        item = engine.record_failure(root, rt, inp.get("tool_use_id"), o, inp.get("cwd") or root,
                                      inp.get("session_id") or "")
-    ctx = []
-    if item["kind"] == "command":
-        ctx.append("never-say-it-twice noted failure %s (`%s`). If another command works instead, the lesson will be "
-                   "kept so the next session doesn't repeat this." % (item["id"], engine.matching.head_of(cmd)))
-    warn = engine.no_tests_warning(cmd, error)
-    if warn:
-        ctx.append(warn)
-    _ctx("PostToolUseFailure", ctx)
+    _ctx("PostToolUseFailure", _outcome_notes(cmd, o, item))
 
 
 def stop(root: str, inp: dict) -> None:
@@ -154,11 +165,12 @@ def stop(root: str, inp: dict) -> None:
                         left.append("failure %s has no lesson" % f["id"])
                 elif key.startswith(("repair:", "stale:")):
                     item = next((x for x in rt["repairs"] + rt["stale"] if x.get("key") == key), None)
-                    if item and _still_there(root, item):
-                        item["unresolved"] = True
-                        left.append("%s:%d still says `%s`" % (item["file"], item["line"], item["ref"]))
-                    elif item:
+                    state = _repair_state(root, item) if item else None
+                    if state == "done":
                         item["done"] = True
+                    elif item:
+                        item["unresolved"] = True
+                        left.append("%s:%d %s" % (item["file"], item["line"], state))
             rt["asked"] = []
             if left:
                 _out({"systemMessage": "never-say-it-twice: left unresolved: " + "; ".join(left)})
@@ -179,16 +191,17 @@ def stop(root: str, inp: dict) -> None:
             asks.append("`%s` failed (%s) and then `%s` worked. If that shows how this project really works, keep it: "
                         "`nsit learn --failed %s --worked %s --lesson \"<how it works, as one instruction>\" --why "
                         "\"...\"`. If it was a fluke or a different job, run `nsit dismiss %s --reason \"...\"`." % (
-                            f["cmd"], (f.get("error") or "").split("\n")[0][:120], w["cmd"], f["id"], w["id"], f["id"]))
+                            f["cmd"], f.get("signal") or "failed", w["cmd"], f["id"], w["id"], f["id"]))
         for item in (rt.get("repairs") or []) + (rt.get("stale") or []):
             k = item.get("key")
             if not k or k in rt["prompted"] or item.get("done") or item.get("unresolved"):
                 continue
-            if not _still_there(root, item):
+            if _repair_state(root, item) == "done":
                 item["done"] = True
                 continue
             keys.append(k)
-            fix = " Correct it to `%s`." % item["suggestion"] if item.get("suggestion") else ""
+            want = item.get("suggestion") or item.get("expect")
+            fix = " Correct it to use `%s`." % want if want else ""
             asks.append("%s:%d is out of date: %s.%s Fix the line in place (don't add a second, contradicting line; "
                         "don't just delete it)." % (item["file"], item["line"], item["problem"], fix))
         if not asks:
@@ -198,15 +211,36 @@ def stop(root: str, inp: dict) -> None:
     _out({"decision": "block", "reason": "never-say-it-twice, before you finish:\n- " + "\n- ".join(asks)})
 
 
-def _still_there(root: str, item: dict) -> bool:
-    """Is the outdated line still in the file, unchanged? Rewriting it counts as the repair, even if the new
-    line still mentions the old command to explain why not to use it."""
+def _repair_state(root: str, item: dict) -> str:
+    """"done" only when the outdated line is gone AND, where the replacement is known, the file now says it.
+    Deleting the line without the replacement is not a repair: the policy it carried would be lost."""
+    from scan import BLOCK_BEGIN, BLOCK_END
+
     try:
         with open(os.path.join(root, item["file"]), encoding="utf-8", errors="ignore") as fh:
-            lines = [ln.strip() for ln in fh.read().split("\n")]
+            lines = fh.read().split("\n")
     except OSError:
-        return False
-    return (item.get("text") or "").strip() in lines
+        return "is missing (the file was removed)"
+    mine, in_block = [], False
+    for ln in lines:  # the person's part of the file, plus lines corrected in place; not the generated block
+        st = ln.strip()
+        if st.startswith(BLOCK_BEGIN):
+            in_block = True
+        elif st.startswith(BLOCK_END):
+            in_block = False
+        elif not in_block:
+            mine.append(st)
+    if (item.get("text") or "").strip() in mine:
+        return "still says `%s`" % item["ref"]
+    want = item.get("suggestion") or item.get("expect")
+    if not want:
+        return "done"
+    if item.get("kind") == "command" or item.get("expect"):
+        ok = any(engine.matching.command_in_line(want, ln) for ln in mine)
+    else:
+        ok = any(want in ln for ln in mine)
+    return "done" if ok else "was removed but nothing says `%s` instead" % want
+
 
 def _fingerprint_ids(inp: dict, root: str) -> None:
     """Session, tool and prompt ids are long random strings the scrubber would (rightly) treat as secrets.
@@ -220,6 +254,7 @@ def _fingerprint_ids(inp: dict, root: str) -> None:
 
 HANDLERS = {
     "session-start": session_start,
+    "session-end": session_end,
     "prompt": user_prompt,
     "pre-tool": pre_tool,
     "post-tool": post_tool,

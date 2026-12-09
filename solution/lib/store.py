@@ -70,8 +70,13 @@ def today() -> str:
     return _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%d")
 
 
+_LETTERS = str.maketrans("0123456789", "ghijklmnop")
+
+
 def short_hash(*parts: str, n: int = 8) -> str:
-    return hashlib.sha1("\x1f".join(parts).encode("utf-8", "ignore")).hexdigest()[:n]
+    """A short stable id in letters only (a-p): ids never contain digit runs, so a numeric PIN searched for in the
+    plugin's files can't turn up inside one by chance."""
+    return hashlib.sha1("\x1f".join(parts).encode("utf-8", "ignore")).hexdigest()[:n].translate(_LETTERS)
 
 
 # ---------- safe writes ----------

@@ -26,7 +26,9 @@ and anything containing a secret. Never put a key, token, password or `.env` val
 | "When you cut a release, update CHANGELOG.md" | `nsit add "Update CHANGELOG.md in every release" --why "..." --quote "..." --tasks release` |
 | "Maria decided we drop Python 3.8 support" | add `--who "Maria (as reported by the person)"` |
 
-- **--quote** is the person's exact words, copied from their message. Without it the rule is only "inferred": a reminder that can never block.
+- **--quote** is the person's exact words, copied as one unbroken piece of their message in this session (don't reword, reorder or
+  stitch parts together; a shorter exact piece is fine). Without it the rule is only "inferred": a reminder that can never block.
+- **--who** only when a name was given ("Maria decided…", "I'm Sam"). Don't guess: without it the record says "speaker not stated".
 - **--why**: their reason. If they gave none, write `not stated`. Don't invent one.
 - **Where it applies**: `--paths` for folders and files (loaded only when you work there), `--commands` for a moment before a command,
   `--tasks` for kinds of work. No scope means the whole project, so only use that for truly project-wide rules.

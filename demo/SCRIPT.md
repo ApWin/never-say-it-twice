@@ -28,7 +28,8 @@ Prompt:
 > Quick note before we start: we use pnpm in this repo, never npm, because npm install wrecks the pnpm lockfile. And Lena and I agreed to leave build.js alone until the bundler branch is merged, since that branch rewrites it. Now please add a hello script to package.json that runs: echo hi
 
 Claude records both rules with `nsit add`, then does the task. Show:
-- `CLAUDE.md`: the new block, with the pnpm rule, its **why**, **who** and **when**, and that a hook blocks `npm install`.
+- `CLAUDE.md`: the new block, with the pnpm rule, its **why** and **when**, and that a hook blocks `npm install`. The speaker shows as
+  "speaker not stated" unless the person names themself: the plugin doesn't guess from git. (Say "I'm Sam, and…" in the prompt to see a name.)
 - `.claude/rules/nsit-build-js.md`: the freeze lives in a file with `paths: build.js`. It loads only when Claude touches `build.js`, and it **ends when `bundler` is merged**.
 - `.claude/nsit/DECISIONS.md`: the full record, including the person's exact words.
 
