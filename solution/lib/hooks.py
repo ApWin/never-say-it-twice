@@ -80,7 +80,7 @@ def _response_text(resp) -> str:
     if isinstance(resp, str):
         return resp
     if isinstance(resp, dict):
-        return "\n".join(str(resp.get(k) or "") for k in ("stdout", "stderr", "output", "error"))
+        return "\n".join(v for v in resp.values() if isinstance(v, str))
     return json.dumps(resp)[:20000] if resp is not None else ""
 
 
@@ -91,12 +91,24 @@ def post_tool(root: str, inp: dict) -> None:
     if not cmd.strip() or cmd.strip().startswith("nsit"):
         return
     ctx = []
+    output = _response_text(inp.get("tool_response"))
+    masked = engine.masked_failure(cmd, output)
     with transaction(root, render_after=False) as (_led, rt):
         if seen_before(rt, "post:" + str(inp.get("tool_use_id"))):
             return
-        engine.record_success(root, rt, inp.get("tool_use_id"), cmd, inp.get("cwd") or root, inp.get("session_id") or "")
-    warn = engine.no_tests_warning(cmd, _response_text(inp.get("tool_response")))
-    if warn:
+        if masked:
+            # The pipe hid the exit status; the output shows the command failed. Count it as a failure.
+            error = "exit status hidden by a pipe; the output shows a failure:\n" + output.strip()[-360:]
+            error = error.replace(root, "<project>").replace(os.path.expanduser("~"), "~")
+            item = engine.record_failure(root, rt, inp.get("tool_use_id"), masked, error, inp.get("cwd") or root,
+                                         inp.get("session_id") or "")
+            ctx.append("never-say-it-twice: `%s` failed; the pipe only hid its exit status (noted as %s). Don't treat "
+                       "this as a pass." % (masked, item["id"]))
+        else:
+            engine.record_success(root, rt, inp.get("tool_use_id"), cmd, inp.get("cwd") or root,
+                                  inp.get("session_id") or "")
+    warn = engine.no_tests_warning(cmd, output)
+    if warn and not masked:
         ctx.append(warn)
     _ctx("PostToolUse", ctx)
 
@@ -187,13 +199,14 @@ def stop(root: str, inp: dict) -> None:
 
 
 def _still_there(root: str, item: dict) -> bool:
+    """Is the outdated line still in the file, unchanged? Rewriting it counts as the repair, even if the new
+    line still mentions the old command to explain why not to use it."""
     try:
         with open(os.path.join(root, item["file"]), encoding="utf-8", errors="ignore") as fh:
-            body = fh.read()
+            lines = [ln.strip() for ln in fh.read().split("\n")]
     except OSError:
         return False
-    return ("`%s" % item["ref"]) in body or (" %s" % item["ref"]) in body and item.get("kind") == "path"
-
+    return (item.get("text") or "").strip() in lines
 
 def _fingerprint_ids(inp: dict, root: str) -> None:
     """Session, tool and prompt ids are long random strings the scrubber would (rightly) treat as secrets.

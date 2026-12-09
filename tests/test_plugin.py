@@ -313,6 +313,26 @@ class LearnTest(Base):
         self.r.ran("pnpm install", ok=True)
         self.assertEqual(self.r.stop(), {})
 
+    def test_failure_hidden_by_a_pipe_is_still_a_failure(self):
+        out = self.r.ran("pnpm test 2>&1 | tail -40", ok=True,
+                         error="pnpm test starts watch mode, which needs an interactive terminal.\n ELIFECYCLE  Test failed.")
+        self.assertIn("pipe only hid", json.dumps(out))
+        self.r.ran("pnpm test:ci", ok=True)
+        rt = self.r.runtime()
+        f, s = rt["failures"][-1], rt["successes"][-1]
+        self.assertEqual(f["cmd"], "pnpm test")
+        self.r.write("CLAUDE.md", "# Project\n\n- Run tests with `pnpm test`.\n")
+        out = self.r.nsit("learn", "--failed", f["id"], "--worked", s["id"], "--lesson", "Run tests once with pnpm test:ci",
+                          "--why", "pnpm test is watch mode and needs a terminal")
+        self.assertIn("Kept lesson", out)
+        denied, reason = self.r.bash("pnpm test 2>&1 | tail -40")
+        self.assertTrue(denied)
+        self.assertIn("pnpm test:ci", reason)
+        self.assertFalse(self.r.bash("pnpm test:ci")[0])
+        self.assertEqual(self.r.stop().get("decision"), "block")  # the CLAUDE.md line must be corrected
+        self.r.write("CLAUDE.md", "# Project\n\n- Run tests with `pnpm test:ci`.\n")
+        self.assertNotIn("still says", self.r.stop(active=True).get("systemMessage", ""))
+
     def test_zero_tests_is_not_a_pass(self):
         out = self.r.ran("pytest services/api/tests", ok=True, error="collected 0 items\n\nno tests ran in 0.01s")
         self.assertIn("zero tests", json.dumps(out))

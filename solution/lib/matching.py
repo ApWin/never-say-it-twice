@@ -29,9 +29,18 @@ def tokenize(cmd: str) -> list:
         return cmd.split()
 
 
+_FD_DUP = re.compile(r"\s*\d*>&\s*\d+")
+_REDIRECT = re.compile(r"\s*\d*(?:>>?|<|&>)\s*(?:\"[^\"]*\"|'[^']*'|[^\s;&|()]+)")
+
+
+def strip_redirects(cmd: str) -> str:
+    """`pnpm test 2>&1 > out.txt` -> `pnpm test`: redirections don't change which command runs."""
+    return _REDIRECT.sub(" ", _FD_DUP.sub(" ", cmd))
+
+
 def simple_commands(cmd: str) -> list:
     out, cur = [], []
-    for tok in tokenize(cmd):
+    for tok in tokenize(strip_redirects(cmd)):
         if tok in _SEPARATORS:
             if cur:
                 out.append(cur)
@@ -80,6 +89,12 @@ def command_matches(pattern: str, cmd: str) -> bool:
                 all(any(fnmatch.fnmatchcase(t, r) for t in tail) for r in rest):
             return True
     return False
+
+
+def before_pipe(cmd: str) -> str:
+    """The command whose output is being piped: `pnpm test 2>&1 | tail -40` -> `pnpm test`."""
+    cmds = simple_commands(cmd.split("|", 1)[0]) if "|" in cmd else simple_commands(cmd)
+    return " ".join(shlex.quote(t) if " " in t else t for t in (cmds[-1] if cmds else []))
 
 
 def head_of(cmd: str, max_words: int = 3) -> str:

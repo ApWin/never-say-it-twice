@@ -263,9 +263,12 @@ _COMMAND_PROBLEM = re.compile(r"(?i)(command not found|not found: |no such file 
                               r"configured to use|use (?:pnpm|yarn|npm|bun) instead|only allows|"
                               r"file or directory not found|no tests ran|collected 0 items|no test files|"
                               r"exit code 127|ERR_PNPM|Usage Error|lockfile|could not find|does not exist|"
-                              r"no rule to make target|not installed)")
-_CHECKS_FAILED = re.compile(r"(?i)(\d+ failed|assertionerror|tests? failed|failures?:|expected .* (?:to|but)|"
-                            r"\bFAIL\b|error TS\d+|\d+ errors? found|traceback \(most recent call last\))")
+                              r"no rule to make target|not installed|needs an interactive terminal|requires a tty|"
+                              r"not a tty|stdin is not a terminal|watch mode)")
+# Real test or type-check failures (not pnpm's generic "Test failed", which any non-zero exit prints).
+_CHECKS_FAILED = re.compile(r"(?i)([1-9]\d* failed|# fail [1-9]|\bnot ok \d+|assertionerror|failures?:|"
+                            r"expected .* (?:to|but)|(?-i:\bFAIL\b)|error TS\d+|[1-9]\d* errors? found|"
+                            r"traceback \(most recent call last\))")
 _OPS = {
     "test": {"test", "tests", "spec", "pytest", "jest", "vitest", "mocha", "rspec", "phpunit", "unittest", "ava", "tap"},
     "build": {"build", "compile", "bundle", "tsc", "webpack", "vite", "rollup", "esbuild", "package", "assemble"},
@@ -591,6 +594,21 @@ def pre_tool(root: str, led: dict, rt: dict, tool: str, tool_input: dict, event_
 
 _NO_TESTS = re.compile(r"(?i)(collected 0 items|no tests ran|no tests found|no test files|ran 0 tests|"
                        r"0 passing|no tests to run|testing: warning: no tests|0 tests? (?:passed|run))")
+
+
+_FAILED_OUTPUT = re.compile(r"(?i)(ELIFECYCLE|Test failed|npm ERR!|ERR_PNPM|exited with (?:code )?[1-9]|"
+                            r"exit (?:code|status) [1-9]|command failed|needs an interactive terminal|"
+                            r"command not found|missing script|no such file or directory|cannot find module)")
+
+
+def masked_failure(cmd: str, output: str) -> str | None:
+    """A piped command that exited 0 only because of the pipe, while its output shows it failed.
+    Returns the command before the pipe, or None."""
+    if "|" not in matching.strip_redirects(cmd).replace("||", ""):
+        return None
+    if not _FAILED_OUTPUT.search(output or ""):
+        return None
+    return matching.before_pipe(cmd) or None
 
 
 def is_test_command(cmd: str) -> bool:

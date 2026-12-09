@@ -102,22 +102,23 @@ single quotes. Anything else goes through your normal permission settings. `nsit
 | `SessionStart` | Ends rules whose condition is met, adopts prohibitions written in instruction files, corrects moved paths in kept rules, finds stale lines, regenerates files, and tells Claude in a few lines what changed and how to record rules |
 | `UserPromptSubmit` | Records the prompt (for quote checks), flags a possible decision, a correction ("again", "I told you") or an ending ("shipped", "no longer applies"), and brings in task rules |
 | `PreToolUse` (Bash, Edit, Write, MultiEdit, NotebookEdit) | Checks the rules the action depends on: ends them if their condition is now met, blocks, counts violations, pauses before moment rules, protects the plugin's own files |
-| `PostToolUse` / `PostToolUseFailure` (Bash) | Records successes and failures for lessons; flags test runs that ran zero tests or hid their exit status behind `| tail` |
+| `PostToolUse` / `PostToolUseFailure` (Bash) | Records successes and failures for lessons. A piped command whose output shows it failed (`pnpm test 2>&1 \| tail` printing `ELIFECYCLE`) counts as a failure of the command before the pipe. Flags test runs that ran zero tests |
 | `Stop` | Once per item: an unrecorded decision, an unlearned fix, a stale line still in place. Then verifies and reports what's left |
 
 All hooks fail open: an internal error is logged (scrubbed) to `.claude/nsit/runtime/errors.log` and Claude carries on.
 
 ## Tested
 
-- `python3 -m unittest discover -s tests -v`: 28 acceptance tests that drive the hooks with the JSON Claude Code sends,
+- `python3 -m unittest discover -s tests -v`: 29 acceptance tests that drive the hooks with the JSON Claude Code sends,
   including: one decision in passing kept with who/when/why; a freeze that ends when its branch merges (and not before);
   an uncheckable end that keeps the restriction; a moved folder and a missing script flagged with the repair forced once;
   path, command and task scoping; a wrong command learned and blocked with the alternative; an unrelated success, a failing test run
-  and a network blip *not* learned; zero-test runs flagged; a changed convention replacing the old line; restating as a no-op;
+  and a network blip *not* learned; a failure hidden by `| tail` still caught; zero-test runs flagged; a changed convention replacing the old line; restating as a no-op;
   in-place replacement of a hand-written line; a written prohibition escalating to a block on the second violation;
   the same event counted once; explicit prohibitions blocked at once; Claude unable to lift a block itself;
   no secret kept anywhere; eight concurrent writes with none lost; an interrupted write repaired; the person's own text untouched.
-- Real Claude Code sessions (`claude -p` with only this plugin loaded, as in `try-plugin`) on two small demo projects:
+- Real Claude Code sessions (`claude -p` with only this plugin loaded, as in `try-plugin`) on small demo projects, including the
+  five-session story in `demo/SCRIPT.md`:
   a decision in passing was kept with who/why/end and blocks; the next session followed it and refused the frozen file, citing
   who and why; after the branch merged, the next session found the freeze ended and edited the file; `npm test` failed, `pnpm test`
   worked, the lesson was kept and a moved path in `CLAUDE.md` was corrected in place in the same turn; the next session went straight
@@ -144,6 +145,7 @@ solution/                 the plugin
                           scrub.py (secrets), hooks.py, cli.py
   skills/never-say-it-twice/SKILL.md   how Claude turns what you said into a record
 tests/test_plugin.py      acceptance tests
+demo/setup.sh, SCRIPT.md  a resettable demo project and the video script (five sessions, all six jobs)
 DESIGN.md                 the design and the research it leans on
 .worklog/                 the build log, kept by Claude
 .claude/settings.json     the Claude Code configuration this was built with
