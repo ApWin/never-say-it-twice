@@ -520,6 +520,7 @@ def learn(root: str, led: dict, rt: dict, failed_id: str, worked_id: str, lesson
                     "problem": "`%s` fails in this project; `%s` works" % (head, w["cmd"]), "rule": new["id"],
                     "expect": " ".join(_main_command(w["cmd"]))[:160], "key": "repair:%s:%s" % (x["file"], head),
                     "line_hash": short_hash(x["text"].strip()), "seen": line_hashes(root, x["file"])}
+            item["id"] = item_id(item)
             if not any(r.get("key") == item["key"] for r in rt["repairs"]):
                 rt["repairs"].append(item)
             msgs.append("Correct this line (don't delete it): %s:%d: %s" % (x["file"], x["line"], x["text"][:160]))
@@ -528,12 +529,23 @@ def learn(root: str, led: dict, rt: dict, failed_id: str, worked_id: str, lesson
     return new, msgs
 
 
-def dismiss(rt: dict, failed_id: str, reason: str) -> str:
+def dismiss(rt: dict, failed_id: str, reason: str, quote: str = "", root: str | None = None) -> str:
     for f in rt["failures"]:
         if f.get("id") == failed_id:
             f["handled"] = "dismissed: " + (reason or "no reason given")
             return "Dismissed %s." % failed_id
-    return "No recorded failure %s." % failed_id
+    for it in (rt.get("stale") or []) + (rt.get("repairs") or []):
+        if item_id(it) != failed_id:
+            continue
+        about = " ".join([it.get("text") or "", it.get("ref") or ""])
+        ok = quote and grounded(quote, rt, root) and len(_words(quote)) >= 2 and \
+            (_END_CUE.search(quote) or _content(quote) & _content(about))
+        if not ok:
+            return ("Refused: %s is an instruction line that went out of date, and only the person can say it isn't "
+                    "needed. Pass --quote with their words from this session saying so." % failed_id)
+        it["done"], it["dismissed"] = True, '%s (the person: "%s")' % (reason or "not needed", quote)
+        return "Dismissed %s: %s:%d won't be asked about again." % (failed_id, it["file"], it["line"])
+    return "No recorded failure or outdated line %s." % failed_id
 
 
 def skip(rt: dict, reason: str) -> str:
@@ -593,7 +605,16 @@ def maintain(root: str, led: dict, rt: dict) -> list:
         for target in scan.prohibitions_in(text):
             k = "doc:%s:%s" % (rel, short_hash(text.strip(), target))
             present[k] = (rel, n, text)
-            if any(r.get("key") == k for r in led["rules"]):
+            existing = next((r for r in led["rules"] if r.get("key") == k), None)
+            if existing:
+                if existing.pop("line_gone", None) and existing.get("status") == "expired":
+                    # the line was removed and is written again (a branch switch, a revert): it applies again
+                    existing["status"] = "active"
+                    existing.pop("ended", None)
+                    existing.setdefault("counts", {})["violations"] = 0
+                    existing["enforcement"] = "remind"  # first violation pointed out again, the second blocked
+                    _history(existing, "its line is back in %s:%d; watched again, violation count restarted" % (rel, n))
+                    report.append("%s is back in force: its line is in %s:%d again." % (existing["id"], rel, n))
                 continue
             kind = scan.classify_target(target)
             folder = os.path.dirname(rel) if not rel.startswith(".claude/") else ""
@@ -611,10 +632,14 @@ def maintain(root: str, led: dict, rt: dict) -> list:
                       evidence="doc", status="active", enforcement="remind",
                       check={"commands": [target] if kind == "command" else [],
                              "paths": [target] if kind == "path" else []})
-    for r in live_rules(led):
-        if r.get("evidence") == "doc" and r["key"] not in present:
-            _end(r, "expired", "its line was removed from %s" % ((r.get("source") or {}).get("ref") or "the file"))
-        elif r.get("evidence") == "doc":
+    for r in led["rules"]:
+        if r.get("evidence") != "doc" or not str(r.get("key", "")).startswith("doc:"):
+            continue
+        if r["key"] not in present:
+            r["line_gone"] = True  # remembered, so the rule comes back if the line does
+            if r.get("status") in LIVE:
+                _end(r, "expired", "its line was removed from %s" % ((r.get("source") or {}).get("ref") or "the file"))
+        elif r.get("status") in LIVE:
             rel, n, _t = present[r["key"]]
             r["source"]["ref"] = "%s:%d" % (rel, n)
             r["scope"] = _scope(scopes.get(rel) if rel in scopes else scan.file_scope(root, rel))
@@ -639,22 +664,55 @@ def maintain(root: str, led: dict, rt: dict) -> list:
                 r["unresolved_reason"] = "`%s` no longer exists" % a
                 report.append("%s refers to `%s`, which no longer exists; check whether it still applies." % (r["id"], a))
     # 4. stale hand-written lines
-    old = {i.get("key"): i for i in rt.get("stale") or []}
+    old_items = list(rt.get("stale") or [])
+    old = {i.get("key"): i for i in old_items}
     items = []
     for it in scan.stale_items(root, hw):
         it["key"] = "stale:%s:%s" % (it["file"], it["ref"])
+        it["id"] = item_id(it)
         if it["key"] in old:
-            it["prompted"] = old[it["key"]].get("prompted")
-            it["seen"] = old[it["key"]].get("seen")
+            for f in ("prompted", "seen", "dismissed"):
+                if old[it["key"]].get(f):
+                    it[f] = old[it["key"]][f]
         it.setdefault("seen", None) or it.update(seen=line_hashes(root, it["file"]))
         it["line_hash"] = short_hash(it["text"].strip())
+        if it.get("dismissed"):
+            it["done"] = True
         items.append(it)
+    current = {i["key"] for i in items}
+    # A line deleted without a working replacement is still open: it stays until a corrected line is written or the
+    # person dismisses it. It is not lost because the file no longer shows it.
+    carried = []
+    for o in old_items:
+        if o.get("key") in current or o.get("done") or o.get("dismissed"):
+            continue
+        state = repair_state(root, o)
+        if state == "done":
+            continue
+        o["id"], o["state"], o["carried"] = item_id(o), state, True
+        items.append(o)
+        carried.append(o)
     rt["stale"] = items
     for it in items:
+        if it.get("carried") or it.get("done"):
+            continue
         report.append("Stale line %s:%d: %s.%s" % (
             it["file"], it["line"], it["problem"],
             " Correct it to `%s` (don't delete the line)." % it["suggestion"] if it.get("suggestion") else
             " Correct it in place; if you can't tell what replaces it, ask the person. Don't just delete it."))
+    for it in rt.get("repairs") or []:
+        if it.get("done") or it.get("dismissed"):
+            continue
+        state = repair_state(root, it)
+        if state == "done":
+            it["done"] = True
+        elif it.get("unresolved"):
+            it["id"], it["state"] = item_id(it), state
+            carried.append(it)
+    for it in carried:
+        report.append("Still open from an earlier session: %s:%d %s (%s). Ask the person what replaces it and write the "
+                      "corrected line; if they say it isn't needed, run `nsit dismiss %s --quote \"<their words>\"`." % (
+                          it["file"], it["line"], it["state"], it["problem"], it["id"]))
     return report
 
 
@@ -849,6 +907,57 @@ def record_success(root: str, rt: dict, event_id: str, cmd: str, cwd: str, sessi
     item = {"id": sid, "event": event_id, "cmd": safe_cmd(cmd), "cwd": cwd, "session": session, "ts": now_iso()}
     rt["successes"].append(item)
     return item
+
+
+def repair_state(root: str, item: dict) -> str:
+    """"done" only when the outdated line is gone AND, where the replacement is known, the file now says it.
+    Deleting the line without the replacement is not a repair: the policy it carried would be lost."""
+    try:
+        with open(os.path.join(root, item["file"]), encoding="utf-8", errors="ignore") as fh:
+            lines = fh.read().split("\n")
+    except OSError:
+        return "is missing (the file was removed)"
+    mine, in_block = [], False
+    for ln in lines:  # the person's part of the file, plus lines corrected in place; not the generated block
+        st = ln.strip()
+        if st.startswith(scan.BLOCK_BEGIN):
+            in_block = True
+        elif st.startswith(scan.BLOCK_END):
+            in_block = False
+        elif not in_block:
+            mine.append(st)
+    stale_kind = str(item.get("key", "")).startswith("stale:")
+    if item.get("line_hash"):
+        still = item["line_hash"] in {short_hash(ln) for ln in mine}
+    else:
+        still = (item.get("text") or "").strip() in mine
+    if still:
+        if stale_kind and scan.line_checks_out(root, item["file"], item.get("text") or ""):
+            return "done"  # the line was right after all: what it names exists now (script added, path restored)
+        return "still says `%s`" % item["ref"]
+    want = item.get("suggestion") or item.get("expect")
+    seen = set(item.get("seen") or [])
+    fresh = [ln for ln in mine if short_hash(ln) not in seen]  # only a line written since counts as the fix
+    if not want:
+        # Nothing known replaces it (a script that is simply gone): only a corrected line counts. It must be about the
+        # same thing as the old line, and name a command or path that works now. Deleting the line loses what it said.
+        ref_words = _content(item.get("ref") or "")
+        topic = _content(item.get("text") or "") - ref_words
+        for ln in fresh:
+            if (not topic or topic & _content(ln)) and scan.line_checks_out(root, item["file"], ln):
+                return "done"
+        return ("was removed, and no corrected line says what replaces `%s` (nothing known does); check it with the "
+                "person" % item["ref"])
+    if item.get("kind") == "command" or item.get("expect"):
+        ok = any(matching.command_in_line(want, ln) for ln in fresh)
+    else:
+        ok = any(re.search(r"(?<![\w./-])%s(?![\w.-])" % re.escape(want.rstrip("/")), ln) for ln in fresh)
+    return "done" if ok else "was removed but no corrected line says `%s` instead" % want
+
+
+def item_id(it: dict) -> str:
+    """A short id for an outdated-line item, for `nsit dismiss`."""
+    return it.get("id") or "l-" + short_hash(it.get("key") or "", n=6)
 
 
 def line_hashes(root: str, rel: str) -> list:

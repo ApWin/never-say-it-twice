@@ -528,6 +528,54 @@ class CleanTest(Base):
         self.r.write("package.json", json.dumps({"name": "x", "scripts": {"build": "tsc", "compile": "tsc"}}))
         self.assertNotIn("left unresolved", json.dumps(self.r.stop(active=True)))
 
+    def test_a_placeholder_is_not_a_correction(self):
+        for placeholder in ("- Compile with `TODO`.", "- Compile with `<command>`.", "- Compile with `FIXME`."):
+            self.tearDown()
+            self.setUp()  # a fresh project for each placeholder
+            self._missing_script()
+            self.r.write("CLAUDE.md", "# Project\n\n%s\n- Keep PRs small.\n" % placeholder)
+            self.assertIn("left unresolved", json.dumps(self.r.stop(active=True)), placeholder)
+
+    def test_a_make_target_that_exists_is_a_correction(self):
+        self._missing_script()
+        self.r.write("Makefile", "compile:\n\ttsc\n")
+        self.r.write("CLAUDE.md", "# Project\n\n- Compile with `make compile`.\n- Keep PRs small.\n")
+        self.assertNotIn("left unresolved", json.dumps(self.r.stop(active=True)))
+
+    def _deleted_and_reopened(self):
+        self._missing_script()
+        self.r.write("CLAUDE.md", "# Project\n\n- Keep PRs small.\n")
+        self.assertIn("left unresolved", json.dumps(self.r.stop(active=True)))
+        self.r.hook("session-end", {"reason": "exit"})
+        return json.dumps(self.r.hook("session-start", {"source": "startup"}))
+
+    def test_an_open_line_fix_carries_into_the_next_session(self):
+        ctx = self._deleted_and_reopened()
+        self.assertIn("Still open from an earlier session", ctx)
+        self.assertIn("npm run build", ctx)
+        item = next(i for i in self.r.runtime()["stale"] if not i.get("done"))
+        self.assertIn("nsit dismiss %s" % item["id"], ctx)
+        again = json.dumps(self.r.hook("session-start", {"source": "startup"}))
+        self.assertIn("Still open from an earlier session", again, "still there until fixed or dismissed")
+        self.assertNotEqual(self.r.stop().get("decision"), "block", "asked once already; the note doesn't nag")
+
+    def test_an_open_line_fix_is_settled_by_a_later_correction(self):
+        self._deleted_and_reopened()
+        self.r.write("CLAUDE.md", "# Project\n\n- Compile with `npm run compile`.\n- Keep PRs small.\n")
+        ctx = json.dumps(self.r.hook("session-start", {"source": "startup"}))
+        self.assertNotIn("Still open", ctx)
+
+    def test_only_the_person_can_dismiss_an_open_line_fix(self):
+        self._deleted_and_reopened()
+        lid = next(i for i in self.r.runtime()["stale"] if not i.get("done"))["id"]
+        self.assertIn("Refused", self.r.nsit("dismiss", lid, "--reason", "cleanup", check=False))
+        self.r.prompt("ok thanks")
+        self.assertIn("Refused", self.r.nsit("dismiss", lid, "--quote", "ok thanks", check=False))
+        self.r.prompt("we don't need the compile line anymore, the build runs in CI")
+        out = self.r.nsit("dismiss", lid, "--quote", "we don't need the compile line anymore")
+        self.assertIn("Dismissed", out)
+        self.assertNotIn("Still open", json.dumps(self.r.hook("session-start", {"source": "startup"})))
+
     def test_lower_authority_does_not_override_the_person(self):
         self.r.prompt("we use pnpm")
         self.r.nsit("add", "Use pnpm", "--key", "pm", "--quote", "we use pnpm")
@@ -812,6 +860,30 @@ class SecondReviewTest(Base):
         for secret in ("4821", "zq81vv", "k9x2q", "lemon", "deepv4lue", "hunter2", "hunter3", "s3cr3tpass", "abc123def456",
                        "glpat-", "tiger", "482913", "7731", "4111 1111", "123-45-6789", "k3yz9", "Tr0ub4"):
             self.assertNotIn(secret, blob)
+
+
+class RestoredRuleTest(Base):
+    def test_a_written_rule_that_comes_back_is_watched_again(self):
+        rule = "# P\n\n- Never run `npm install`.\n- Keep PRs small.\n"
+        self.r.write("CLAUDE.md", rule)
+        self.r.commit("rules")
+        self.r.hook("session-start", {"source": "startup"})
+        self.assertFalse(self.r.bash("npm install")[0])
+        self.assertTrue(self.r.bash("npm install")[0])
+        self.r.write("CLAUDE.md", "# P\n\n- Keep PRs small.\n")  # another branch, or an edit
+        self.r.hook("session-start", {"source": "startup"})
+        self.assertEqual(self.r.rule("r-0001")["status"], "expired")
+        self.assertFalse(self.r.bash("npm install")[0], "the line is gone, so the rule is")
+        self.r.write("CLAUDE.md", rule)  # back again: a branch switch or a revert
+        ctx = json.dumps(self.r.hook("session-start", {"source": "startup"}))
+        self.assertIn("r-0001 is back in force", ctx)
+        r = self.r.rule("r-0001")
+        self.assertEqual((r["status"], r["enforcement"], r["counts"]["violations"]), ("active", "remind", 0))
+        denied, note = self.r.bash("npm install")
+        self.assertFalse(denied)
+        self.assertIn("violation 1", note, "the count restarted: pointed out first")
+        self.assertTrue(self.r.bash("npm install")[0], "then blocked")
+        self.assertTrue(self.r.bash("npm install")[0])
 
 
 # ---------- safety and robustness ----------

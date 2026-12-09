@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 from collections import Counter
 
 from store import git
@@ -199,34 +200,63 @@ def _has(names) -> str:
 
 
 def line_checks_out(root: str, rel: str, text: str) -> bool:
-    """The line names at least one command or path, and none of them is stale now."""
+    """The line names a command or path that is known to exist, and nothing in it is stale."""
     spans = code_spans(text)
-    return bool(spans) and not stale_items(root, [(rel, 0, text)])
+    base_dir = os.path.join(root, os.path.dirname(rel))
+    return bool(spans) and not stale_items(root, [(rel, 0, text)]) and any(_proves(s, root, base_dir) for s in spans)
 
 
-def _script_problem(span: str, root: str, base_dir: str) -> str | None:
+def _script_ref(span: str) -> tuple | None:
+    """("script", name) for `npm run x` / `pnpm x` / `npm test`, ("target", name) for `make x`; else None."""
     toks = span.split()
     if len(toks) < 2:
         return None
     pm = toks[0]
     if pm in ("npm", "pnpm", "yarn", "bun"):
         if toks[1] == "run" and len(toks) >= 3:
-            script = toks[2]
-        elif pm == "npm" and toks[1] in ("test", "start", "t"):
-            script = "test" if toks[1] == "t" else toks[1]
-        elif pm != "npm" and not toks[1].startswith("-") and toks[1] not in _PM_BUILTINS:
-            script = toks[1]
-        else:
-            return None
-        scripts = _package_scripts(root, base_dir)
-        if scripts is not None and script not in scripts:
-            return "package.json has no `%s` script%s" % (script, _has(scripts))
+            return "script", toks[2]
+        if pm == "npm" and toks[1] in ("test", "start", "t"):
+            return "script", "test" if toks[1] == "t" else toks[1]
+        if pm != "npm" and not toks[1].startswith("-") and toks[1] not in _PM_BUILTINS:
+            return "script", toks[1]
         return None
     if pm == "make" and not toks[1].startswith("-"):
-        targets = _make_targets(root, base_dir)
-        if targets is not None and toks[1] not in targets:
-            return "the Makefile has no `%s` target%s" % (toks[1], _has(targets))
+        return "target", toks[1]
     return None
+
+
+def _defined(kind: str, root: str, base_dir: str):
+    return _package_scripts(root, base_dir) if kind == "script" else _make_targets(root, base_dir)
+
+
+def _script_problem(span: str, root: str, base_dir: str) -> str | None:
+    ref = _script_ref(span)
+    if not ref:
+        return None
+    names = _defined(ref[0], root, base_dir)
+    if names is None or ref[1] in names:
+        return None
+    if ref[0] == "script":
+        return "package.json has no `%s` script%s" % (ref[1], _has(names))
+    return "the Makefile has no `%s` target%s" % (ref[1], _has(names))
+
+
+def _proves(span: str, root: str, base_dir: str) -> bool:
+    """Positive evidence that what the span names exists: a script in package.json, a Make target, a path in the
+    project, or an installed program. A placeholder (`TODO`, `<command>`) proves nothing."""
+    ref = _script_ref(span)
+    if ref:
+        names = _defined(ref[0], root, base_dir)
+        return bool(names) and ref[1] in names
+    for p in _path_tokens(span):
+        if os.path.exists(os.path.join(root, p)) or os.path.exists(os.path.join(base_dir, p)):
+            return True
+    toks = span.split()
+    prog = toks[0] if toks else ""
+    if not re.match(r"^[A-Za-z0-9][\w.+-]*$", prog) or prog.upper() == prog and not prog.islower():
+        return False  # TODO, FIXME, XXX, <placeholder>, $VAR
+    return bool(shutil.which(prog) or any(os.path.isfile(os.path.join(d, "node_modules", ".bin", prog))
+                                          for d in (root, base_dir)))
 
 
 def _path_tokens(span: str) -> list:

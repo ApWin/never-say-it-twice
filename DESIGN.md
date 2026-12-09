@@ -78,12 +78,15 @@ hand-written lines are reported to Claude, and the stop gate checks once that th
 **and** a line written since then must say the replacement (the new path, or the command that works); a line that was already in the
 file doesn't count. Deleting the line is not a repair. When nothing known replaces it (a script that is simply gone), Claude is told
 which scripts or targets exist, and only a new line about the same thing that names a command or path that checks out counts; a
-deletion is left unresolved for the person and the turn ends. If the line turns out right (the script was added), it is settled.
+deletion is left unresolved for the person and the turn ends. "Works now" needs positive evidence: a script in `package.json`, a
+Make target, a path in the project or an installed program; a placeholder like `TODO` is none. An open item is carried into later
+sessions and raised at session start until a corrected line appears or the person dismisses it (`nsit dismiss l-xxxx --quote`,
+their words required). If the line turns out right (the script was added), it is settled.
 
 ## Enforcement
 
 - The person says "never X" and X is precise (a command form or a path): **block now**.
-- A hand-written prohibition in `CLAUDE.md` with a precise command or path: watched. The first violation is counted and pointed out; the second is **blocked**. A prohibition written in `mobile/CLAUDE.md` (or a rules file with `paths:`) applies only there: a command is checked in the folder it runs in, following `cd`.
+- A hand-written prohibition in `CLAUDE.md` with a precise command or path: watched. The first violation is counted and pointed out; the second is **blocked**. A removed line ends its rule; a line that comes back (branch switch, revert) brings the rule back with its count restarted. A prohibition written in `mobile/CLAUDE.md` (or a rules file with `paths:`) applies only there: a command is checked in the folder it runs in, following `cd`.
 - An observed lesson: block the exact failing form, with the alternative.
 - Inferred rules: reminders only.
 

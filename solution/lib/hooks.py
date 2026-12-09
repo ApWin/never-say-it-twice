@@ -231,53 +231,7 @@ def _repair_asks(root: str, rt: dict) -> tuple:
 
 
 def _repair_state(root: str, item: dict) -> str:
-    """"done" only when the outdated line is gone AND, where the replacement is known, the file now says it.
-    Deleting the line without the replacement is not a repair: the policy it carried would be lost."""
-    from scan import BLOCK_BEGIN, BLOCK_END
-
-    try:
-        with open(os.path.join(root, item["file"]), encoding="utf-8", errors="ignore") as fh:
-            lines = fh.read().split("\n")
-    except OSError:
-        return "is missing (the file was removed)"
-    mine, in_block = [], False
-    for ln in lines:  # the person's part of the file, plus lines corrected in place; not the generated block
-        st = ln.strip()
-        if st.startswith(BLOCK_BEGIN):
-            in_block = True
-        elif st.startswith(BLOCK_END):
-            in_block = False
-        elif not in_block:
-            mine.append(st)
-    import scan
-
-    stale_kind = str(item.get("key", "")).startswith("stale:")
-    if item.get("line_hash"):
-        still = item["line_hash"] in {short_hash(ln) for ln in mine}
-    else:
-        still = (item.get("text") or "").strip() in mine
-    if still:
-        if stale_kind and scan.line_checks_out(root, item["file"], item.get("text") or ""):
-            return "done"  # the line was right after all: what it names exists now (script added, path restored)
-        return "still says `%s`" % item["ref"]
-    want = item.get("suggestion") or item.get("expect")
-    seen = set(item.get("seen") or [])
-    fresh = [ln for ln in mine if short_hash(ln) not in seen]  # only a line written since counts as the fix
-    if not want:
-        # Nothing known replaces it (a script that is simply gone): only a corrected line counts. It must be about the
-        # same thing as the old line, and name a command or path that works now. Deleting the line loses what it said.
-        ref_words = engine._content(item.get("ref") or "")
-        topic = engine._content(item.get("text") or "") - ref_words
-        for ln in fresh:
-            if (not topic or topic & engine._content(ln)) and scan.line_checks_out(root, item["file"], ln):
-                return "done"
-        return ("was removed, and no corrected line says what replaces `%s` (nothing known does); check it with the "
-                "person" % item["ref"])
-    if item.get("kind") == "command" or item.get("expect"):
-        ok = any(engine.matching.command_in_line(want, ln) for ln in fresh)
-    else:
-        ok = any(re.search(r"(?<![\w./-])%s(?![\w.-])" % re.escape(want.rstrip("/")), ln) for ln in fresh)
-    return "done" if ok else "was removed but no corrected line says `%s` instead" % want
+    return engine.repair_state(root, item)
 
 
 def _fingerprint_ids(inp: dict, root: str) -> None:

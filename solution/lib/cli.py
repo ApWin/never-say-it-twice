@@ -62,9 +62,11 @@ def main(argv=None) -> int:
     l.add_argument("--why", default="")
     l.add_argument("--key", default="")
 
-    d = sub.add_parser("dismiss", help="a failure that teaches nothing (transient, unrelated)")
+    d = sub.add_parser("dismiss", help="a failure that teaches nothing (f-...), or an outdated line the person says "
+                                       "isn't needed (l-..., with --quote)")
     d.add_argument("failed")
     d.add_argument("--reason", default="")
+    d.add_argument("--quote", default="", help="for an outdated line: the person's words saying it isn't needed")
 
     s = sub.add_parser("skip", help="the person's message held no lasting decision")
     s.add_argument("--reason", default="")
@@ -104,7 +106,7 @@ def main(argv=None) -> int:
         return 0
     if args.cmd == "dismiss":
         with transaction(root) as (_led, rt):
-            print(engine.dismiss(rt, args.failed, args.reason))
+            print(engine.dismiss(rt, args.failed, args.reason, args.quote, root))
         return 0
     if args.cmd == "skip":
         with transaction(root, render_after=False) as (_led, rt):

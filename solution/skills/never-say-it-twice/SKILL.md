@@ -59,6 +59,12 @@ If a hook says a command failed and a different one worked, keep the lesson only
 If it was a fluke (network, flaky test) or a different job: `nsit dismiss f-xxxx --reason "..."`.
 The plugin promotes the lesson only on evidence; otherwise it stays a candidate.
 
+## An out-of-date instruction line
+
+Correct it in place to something that exists (a script in package.json, a Make target, a real path). If you can't tell what
+replaces it, ask the person; don't delete it and don't write a placeholder. If they say the line isn't needed, delete it and run
+`nsit dismiss l-xxxx --quote "<their words>"`.
+
 ## Looking
 
 `nsit list` (current rules), `nsit list --all` (with history), `nsit show r-0007`, `nsit check` (end met rules, find stale lines).
